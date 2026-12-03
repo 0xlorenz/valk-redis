@@ -1,3 +1,11 @@
+/// One field and value returned by `HashScanIterator`.
++ class HashField {
+    /// The field name.
+    + field: String
+    /// Its value.
+    + value: String
+}
+
 extend Connection {
 
     /// Reads one page of the keyspace.
@@ -48,10 +56,20 @@ trait ScanCommands {
         return (scan_cursor(reply), scan_items(reply).to_string_map())
     }
 
+    /// Walks every field and value of a hash, a page at a time.
+    + fn hscan_iter(key: String, pattern: String (""), count: uint (0)) HashScanIterator {
+        return HashScanIterator { con: this, key: key, pattern: pattern, count: count }
+    }
+
     /// Reads one page of a sorted set, as members with their scores.
     + fn zscan(key: String, cursor: uint (0), pattern: String (""), count: uint (0)) (uint, Array[ScoredMember]) !Error {
         let reply = this.scan_command("ZSCAN", key, cursor, pattern, count) !>
         return (scan_cursor(reply), scored_members(scan_items(reply)))
+    }
+
+    /// Walks every member and score of a sorted set, a page at a time.
+    + fn zscan_iter(key: String, pattern: String (""), count: uint (0)) ZsetScanIterator {
+        return ZsetScanIterator { con: this, key: key, pattern: pattern, count: count }
     }
 
     fn scan_command(command: String, key: String, cursor: uint, pattern: String, count: uint) Value !Error {
@@ -124,6 +142,85 @@ fn scan_items(reply: Value) Value {
             let value = this.next() !>
             if !isset(value) : return out
             out.append(value)
+        }
+    }
+}
+
+/// Walks the fields and values of a hash, one page at a time.
++ class HashScanIterator {
+    con: Client
+    key: String
+    pattern: String
+    count: uint
+    cursor: uint (0)
+    page: Array[HashField] (.{})
+    index: uint (0)
+    started: bool (false)
+
+    /// Returns the next field and value, or null at the end.
+    + fn next() ?HashField !Error {
+        while true {
+            if this.index < this.page.length : return this.page.get(this.index++) !? null
+            if this.started && this.cursor == 0 : return null
+            let reply = this.con.run(scan_args("HSCAN", this.key, this.cursor, this.pattern, this.count)) !>
+            this.cursor = scan_cursor(reply)
+            let items = scan_items(reply).to_array()
+            let next_page = Array[HashField].new(items.length / 2)
+            let i: uint = 0
+            while i + 1 < items.length {
+                let f = (items.get(i) !? Value.null()).to_string()
+                let v = (items.get(i + 1) !? Value.null()).to_string()
+                next_page.append(HashField { field: f, value: v })
+                i += 2
+            }
+            this.page = next_page
+            this.index = 0
+            this.started = true
+        }
+    }
+
+    /// Collects all remaining fields into a `Map[String]`.
+    + fn all() Map[String] !Error {
+        let out: Map[String] = .{}
+        while true {
+            let entry = this.next() !>
+            if !isset(entry) : return out
+            out.set(entry.field, entry.value)
+        }
+    }
+}
+
+/// Walks the members and scores of a sorted set, one page at a time.
++ class ZsetScanIterator {
+    con: Client
+    key: String
+    pattern: String
+    count: uint
+    cursor: uint (0)
+    page: Array[ScoredMember] (.{})
+    index: uint (0)
+    started: bool (false)
+
+    /// Returns the next member and score, or null at the end.
+    + fn next() ?ScoredMember !Error {
+        while true {
+            if this.index < this.page.length : return this.page.get(this.index++) !? null
+            if this.started && this.cursor == 0 : return null
+            let reply = this.con.run(scan_args("ZSCAN", this.key, this.cursor, this.pattern, this.count)) !>
+            this.cursor = scan_cursor(reply)
+            this.page = scored_members(scan_items(reply))
+            this.index = 0
+            this.started = true
+        }
+    }
+
+    /// Collects all remaining members into an `Array[ScoredMember]`.
+    + fn all() Array[ScoredMember] !Error {
+        let out: Array[ScoredMember] = .{}
+        while true {
+            let entry = this.next() !>
+            if !isset(entry) : return out
+            out.append(entry)
         }
     }
 }

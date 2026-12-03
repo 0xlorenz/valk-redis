@@ -6,7 +6,7 @@ trait KeyCommands {
 
     /// Removes a key and returns whether it existed.
     + fn del(key: String) bool !Error {
-        return (this.run(.{ "DEL", key }) !>).to_int() > 0
+        return (this.fast_int_key("DEL", key) !>) > 0
     }
     /// Removes several keys and returns how many existed.
     + fn del_many(keys: Array[String]) uint !Error {
@@ -15,9 +15,20 @@ trait KeyCommands {
         args.append_many(keys)
         return (this.run(args) !>).to_uint()
     }
+    /// Removes a key asynchronously in the background and returns whether it existed.
+    + fn unlink(key: String) bool !Error {
+        return (this.fast_int_key("UNLINK", key) !>) > 0
+    }
+    /// Removes several keys asynchronously in the background and returns how many existed.
+    + fn unlink_many(keys: Array[String]) uint !Error {
+        if keys.length == 0 : return 0
+        let args = Array[String]{ "UNLINK" }
+        args.append_many(keys)
+        return (this.run(args) !>).to_uint()
+    }
     /// Returns whether a key exists.
     + fn exists(key: String) bool !Error {
-        return (this.run(.{ "EXISTS", key }) !>).to_int() > 0
+        return (this.fast_int_key("EXISTS", key) !>) > 0
     }
     /// Returns how many of `keys` exist. A key present several times counts each time.
     + fn exists_many(keys: Array[String]) uint !Error {
@@ -27,30 +38,50 @@ trait KeyCommands {
         return (this.run(args) !>).to_uint()
     }
     /// Gives a key a lifetime in seconds and returns whether it was set.
-    + fn expire(key: String, seconds: uint) bool !Error {
-        return (this.run(.{ "EXPIRE", key, seconds }) !>).to_int() > 0
+    ///
+    /// Optional `nx`/`xx`/`gt`/`lt` condition flags need Redis 7.0 or newer.
+    + fn expire(key: String, seconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error {
+        let args = Array[String]{ "EXPIRE", key, seconds }
+        append_expire_flags(args, nx, xx, gt, lt)
+        return (this.run(args) !>).to_int() > 0
     }
     /// Gives a key a lifetime in milliseconds and returns whether it was set.
-    + fn pexpire(key: String, milliseconds: uint) bool !Error {
-        return (this.run(.{ "PEXPIRE", key, milliseconds }) !>).to_int() > 0
+    ///
+    /// Optional `nx`/`xx`/`gt`/`lt` condition flags need Redis 7.0 or newer.
+    + fn pexpire(key: String, milliseconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error {
+        let args = Array[String]{ "PEXPIRE", key, milliseconds }
+        append_expire_flags(args, nx, xx, gt, lt)
+        return (this.run(args) !>).to_int() > 0
     }
     /// Makes a key expire at a Unix time in seconds.
-    + fn expire_at(key: String, unix_seconds: uint) bool !Error {
-        return (this.run(.{ "EXPIREAT", key, unix_seconds }) !>).to_int() > 0
+    ///
+    /// Optional `nx`/`xx`/`gt`/`lt` condition flags need Redis 7.0 or newer.
+    + fn expire_at(key: String, unix_seconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error {
+        let args = Array[String]{ "EXPIREAT", key, unix_seconds }
+        append_expire_flags(args, nx, xx, gt, lt)
+        return (this.run(args) !>).to_int() > 0
+    }
+    /// Makes a key expire at a Unix time in milliseconds.
+    ///
+    /// Optional `nx`/`xx`/`gt`/`lt` condition flags need Redis 7.0 or newer.
+    + fn pexpire_at(key: String, unix_ms: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error {
+        let args = Array[String]{ "PEXPIREAT", key, unix_ms }
+        append_expire_flags(args, nx, xx, gt, lt)
+        return (this.run(args) !>).to_int() > 0
     }
     /// Returns the seconds a key still has to live, -1 when it has no lifetime and -2 when it
     /// does not exist.
     + fn ttl(key: String) int !Error {
-        return (this.run(.{ "TTL", key }) !>).to_int()
+        return this.fast_int_key("TTL", key) !>
     }
     /// Returns the milliseconds a key still has to live, -1 when it has no lifetime and -2 when
     /// it does not exist.
     + fn pttl(key: String) int !Error {
-        return (this.run(.{ "PTTL", key }) !>).to_int()
+        return this.fast_int_key("PTTL", key) !>
     }
     /// Removes the lifetime of a key, so that it stays until it is deleted.
     + fn persist(key: String) bool !Error {
-        return (this.run(.{ "PERSIST", key }) !>).to_int() > 0
+        return (this.fast_int_key("PERSIST", key) !>) > 0
     }
     /// Renames a key. Throws `server` when the key does not exist.
     + fn rename(key: String, to: String) !Error {
@@ -71,7 +102,7 @@ trait KeyCommands {
 
     /// Returns the value of a key, or null when it does not exist.
     + fn get(key: String) ?String !Error {
-        return (this.run(.{ "GET", key }) !>).to_string_or_null()
+        return this.fast_get(key) !>
     }
     /// Sets the value of a key and returns whether it was written.
     ///
@@ -79,18 +110,7 @@ trait KeyCommands {
     /// new key and `if_exists` only an existing one, so that either can return false.
     /// `keep_ttl` keeps the lifetime the key already had.
     + fn set(key: String, value: String, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error {
-        let args = Array[String]{ "SET", key, value }
-        if expire_seconds > 0 {
-            args.append("EX")
-            args.append(expire_seconds)
-        } else if expire_ms > 0 {
-            args.append("PX")
-            args.append(expire_ms)
-        } else if keep_ttl : args.append("KEEPTTL")
-        if if_not_exists : args.append("NX")
-        else if if_exists : args.append("XX")
-        let reply = this.run(args) !>
-        return !reply.is_null()
+        return this.fast_set(key, value, expire_seconds, expire_ms, if_not_exists, if_exists, keep_ttl) !>
     }
     /// Sets a key with a lifetime in seconds.
     + fn setex(key: String, value: String, seconds: uint) !Error {
@@ -102,18 +122,37 @@ trait KeyCommands {
     }
     /// Sets a key and returns what it held before.
     + fn getset(key: String, value: String) ?String !Error {
-        return (this.run(.{ "GETSET", key, value }) !>).to_string_or_null()
+        return this.fast_str_key_str("GETSET", key, value) !>
     }
     /// Returns a key and deletes it. Needs Redis 6.2 or newer.
     + fn getdel(key: String) ?String !Error {
         return (this.run(.{ "GETDEL", key }) !>).to_string_or_null()
     }
+    /// Returns the value of a key and optionally updates or removes its expiration.
+    ///
+    /// Needs Redis 6.2 or newer.
+    + fn getex(key: String, expire_seconds: uint (0), expire_ms: uint (0), expire_at_seconds: uint (0), expire_at_ms: uint (0), persist: bool (false)) ?String !Error {
+        let args = Array[String]{ "GETEX", key }
+        if expire_seconds > 0 {
+            args.append("EX")
+            args.append(expire_seconds)
+        } else if expire_ms > 0 {
+            args.append("PX")
+            args.append(expire_ms)
+        } else if expire_at_seconds > 0 {
+            args.append("EXAT")
+            args.append(expire_at_seconds)
+        } else if expire_at_ms > 0 {
+            args.append("PXAT")
+            args.append(expire_at_ms)
+        } else if persist {
+            args.append("PERSIST")
+        }
+        return (this.run(args) !>).to_string_or_null()
+    }
     /// Returns the values of several keys at once; a key that does not exist becomes null.
     + fn mget(keys: Array[String]) Array[?String] !Error {
-        if keys.length == 0 : return .{}
-        let args = Array[String]{ "MGET" }
-        args.append_many(keys)
-        return (this.run(args) !>).to_strings_or_null()
+        return this.fast_mget(keys) !>
     }
     /// Sets several keys at once.
     + fn mset(values: Map[String]) !Error {
@@ -125,21 +164,32 @@ trait KeyCommands {
         }
         this.run(args) !>
     }
+    /// Sets several keys at once only if none of them exist, returning whether they were written.
+    + fn msetnx(values: Map[String]) bool !Error {
+        if values.length == 0 : return false
+        let args = Array[String]{ "MSETNX" }
+        each values as value, key {
+            args.append(key)
+            args.append(value)
+        }
+        return (this.run(args) !>).to_int() > 0
+    }
     /// Appends to a key and returns the new length.
     + fn append(key: String, value: String) uint !Error {
         return (this.run(.{ "APPEND", key, value }) !>).to_uint()
     }
     /// Returns the length of the value of a key, or 0 when it does not exist.
     + fn strlen(key: String) uint !Error {
-        return (this.run(.{ "STRLEN", key }) !>).to_uint()
+        let v = this.fast_int_key("STRLEN", key) !>
+        return v > 0 ? v.to(uint) : 0
     }
     /// Adds 1 to a number held at a key and returns the result. A missing key counts as 0.
     + fn incr(key: String) int !Error {
-        return (this.run(.{ "INCR", key }) !>).to_int()
+        return this.fast_int_key("INCR", key) !>
     }
     /// Adds `amount` to a number held at a key and returns the result.
     + fn incr_by(key: String, amount: int) int !Error {
-        return (this.run(.{ "INCRBY", key, amount }) !>).to_int()
+        return this.fast_int_key_int("INCRBY", key, amount) !>
     }
     /// Adds a floating point `amount` to a number held at a key and returns the result.
     + fn incr_by_float(key: String, amount: float) float !Error {
@@ -147,12 +197,19 @@ trait KeyCommands {
     }
     /// Takes 1 off a number held at a key and returns the result.
     + fn decr(key: String) int !Error {
-        return (this.run(.{ "DECR", key }) !>).to_int()
+        return this.fast_int_key("DECR", key) !>
     }
     /// Takes `amount` off a number held at a key and returns the result.
     + fn decr_by(key: String, amount: int) int !Error {
-        return (this.run(.{ "DECRBY", key, amount }) !>).to_int()
+        return this.fast_int_key_int("DECRBY", key, amount) !>
     }
+}
+
+fn append_expire_flags(args: Array[String], nx: bool, xx: bool, gt: bool, lt: bool) {
+    if nx : args.append("NX")
+    else if xx : args.append("XX")
+    else if gt : args.append("GT")
+    else if lt : args.append("LT")
 }
 
 extend Connection {
@@ -162,15 +219,28 @@ extend Connection {
     /// This walks the whole keyspace and blocks the server while it does; use `scan_iter` on a
     /// database that is in use.
     + fn keys(pattern: String ("*")) Array[String] !Error {
-        return (this.run(.{ "KEYS", pattern }) !>).to_strings()
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(2)
+        this.write_bulk_str("KEYS")
+        this.write_bulk_str(pattern)
+        this.flush() !>
+        return this.receive_strings() !>
     }
     /// Returns a random key, or null when the database is empty.
     + fn random_key() ?String !Error {
-        return (this.run(.{ "RANDOMKEY" }) !>).to_string_or_null()
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(1)
+        this.write_bulk_str("RANDOMKEY")
+        this.flush() !>
+        return this.receive_string_or_null() !>
     }
     /// Returns how many keys the selected database holds.
     + fn dbsize() uint !Error {
-        return (this.run(.{ "DBSIZE" }) !>).to_uint()
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(1)
+        this.write_bulk_str("DBSIZE")
+        this.flush() !>
+        return this.receive_uint() !>
     }
 
     //

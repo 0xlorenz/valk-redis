@@ -6,11 +6,16 @@
 /// When the key holds a `{...}` with something in between, only that part is hashed, so
 /// `{user:1}:name` and `{user:1}:mail` share a slot and can be used in one command.
 + fn key_slot(key: String) uint {
+    return key_slot_bytes(key)
+}
+
+/// Zero-copy variant of `key_slot` operating directly on a byte slice.
++ fn key_slot_bytes(key: local &[u8]) uint {
     let start: uint = 0
     let length = key.length
-    let open = key.index_of_byte('{') !? key.length
+    let open = find_byte(key, '{', 0)
     if open < key.length {
-        let close = key.index_of_byte('}', open + 1) !? key.length
+        let close = find_byte(key, '}', open + 1)
         if close < key.length && close > open + 1 {
             start = open + 1
             length = close - start
@@ -25,6 +30,15 @@
         i++
     }
     return crc % SLOT_COUNT
+}
+
+fn find_byte(data: local &[u8], target: u8, from: uint) uint {
+    let i = from
+    while i < data.length {
+        if data[i] == target : return i
+        i++
+    }
+    return data.length
 }
 
 // CRC16-CCITT (XMODEM), the variant Redis Cluster uses
@@ -58,6 +72,7 @@ value KEYS_DEST_COUNT (8)    // a destination key, a key count, then the keys
 value KEYS_STREAMS (9)       // the first half of what follows STREAMS
 value KEYS_SECOND (10)       // a subcommand, then the key
 value KEYS_REFUSED (11)      // needs one connection for several commands
+value KEYS_FROM_2 (12)       // skip arg 1 (e.g. BITOP operator), keys are args 2..end
 value READ_ONLY (16)         // may be read from a replica
 
 global COMMAND_KEYS: Map[uint] (command_keys())
@@ -65,9 +80,10 @@ global COMMAND_KEYS: Map[uint] (command_keys())
 fn command_keys() Map[uint] {
     let map: Map[uint] = .{}
     add_commands(map, KEYS_NONE, "PING ECHO INFO TIME DBSIZE KEYS SCAN RANDOMKEY FLUSHDB FLUSHALL CONFIG CLIENT CLUSTER COMMAND SCRIPT FUNCTION PUBLISH PUBSUB ROLE LASTSAVE SAVE BGSAVE BGREWRITEAOF SLOWLOG LATENCY ACL MODULE DEBUG WAIT HELLO AUTH READONLY READWRITE")
-    add_commands(map, KEYS_FIRST | READ_ONLY, "GET GETRANGE SUBSTR STRLEN GETBIT BITCOUNT BITPOS TTL PTTL EXPIRETIME PEXPIRETIME TYPE HGET HMGET HGETALL HKEYS HVALS HLEN HEXISTS HSTRLEN HRANDFIELD HSCAN LRANGE LLEN LINDEX LPOS SMEMBERS SISMEMBER SMISMEMBER SCARD SRANDMEMBER SSCAN ZRANGE ZRANGEBYSCORE ZRANGEBYLEX ZREVRANGE ZREVRANGEBYSCORE ZREVRANGEBYLEX ZSCORE ZMSCORE ZCARD ZCOUNT ZLEXCOUNT ZRANK ZREVRANK ZRANDMEMBER ZSCAN XRANGE XREVRANGE XLEN GEOPOS GEODIST GEOHASH GEOSEARCH DUMP")
-    add_commands(map, KEYS_ALL | READ_ONLY, "MGET EXISTS SINTER SUNION SDIFF TOUCH")
-    add_commands(map, KEYS_ALL, "DEL UNLINK PFCOUNT PFMERGE SINTERSTORE SUNIONSTORE SDIFFSTORE")
+    add_commands(map, KEYS_FIRST, "SPUBLISH")
+    add_commands(map, KEYS_FIRST | READ_ONLY, "GET GETRANGE SUBSTR STRLEN GETBIT BITCOUNT BITPOS TTL PTTL EXPIRETIME PEXPIRETIME TYPE HGET HMGET HGETALL HKEYS HVALS HLEN HEXISTS HSTRLEN HRANDFIELD HSCAN LRANGE LLEN LINDEX LPOS SMEMBERS SISMEMBER SMISMEMBER SCARD SRANDMEMBER SSCAN ZRANGE ZRANGEBYSCORE ZRANGEBYLEX ZREVRANGE ZREVRANGEBYSCORE ZREVRANGEBYLEX ZSCORE ZMSCORE ZCARD ZCOUNT ZLEXCOUNT ZRANK ZREVRANK ZRANDMEMBER ZSCAN XRANGE XREVRANGE XLEN XPENDING GEOPOS GEODIST GEOHASH GEOSEARCH DUMP")
+    add_commands(map, KEYS_ALL | READ_ONLY, "MGET EXISTS SINTER SUNION SDIFF TOUCH PFCOUNT")
+    add_commands(map, KEYS_ALL, "DEL UNLINK PFMERGE SINTERSTORE SUNIONSTORE SDIFFSTORE")
     add_commands(map, KEYS_PAIRS, "MSET MSETNX")
     add_commands(map, KEYS_ALL_BUT_LAST, "BLPOP BRPOP BZPOPMIN BZPOPMAX")
     add_commands(map, KEYS_TWO, "RENAME RENAMENX SMOVE RPOPLPUSH LMOVE BLMOVE BRPOPLPUSH COPY ZRANGESTORE GEOSEARCHSTORE")
@@ -77,7 +93,9 @@ fn command_keys() Map[uint] {
     add_commands(map, KEYS_COUNT_AT_1 | READ_ONLY, "ZUNION ZINTER ZDIFF SINTERCARD ZINTERCARD")
     add_commands(map, KEYS_DEST_COUNT, "ZUNIONSTORE ZINTERSTORE ZDIFFSTORE")
     add_commands(map, KEYS_STREAMS, "XREAD XREADGROUP")
-    add_commands(map, KEYS_SECOND, "OBJECT MEMORY XINFO XGROUP")
+    add_commands(map, KEYS_SECOND, "OBJECT MEMORY XGROUP")
+    add_commands(map, KEYS_SECOND | READ_ONLY, "XINFO")
+    add_commands(map, KEYS_FROM_2, "BITOP")
     add_commands(map, KEYS_REFUSED, "MULTI EXEC DISCARD WATCH UNWATCH SELECT SUBSCRIBE PSUBSCRIBE SSUBSCRIBE UNSUBSCRIBE PUNSUBSCRIBE SUNSUBSCRIBE MONITOR QUIT RESET")
     return map
 }
@@ -112,11 +130,13 @@ fn command_slot(args: Array[String]) (int, bool) !Error {
     else if kind == KEYS_SECOND {
         first = 2
         end = 3
+    } else if kind == KEYS_FROM_2 {
+        first = 2
     } else if kind == KEYS_COUNT_AT_2 || kind == KEYS_COUNT_AT_1 || kind == KEYS_DEST_COUNT {
         let at: uint = kind == KEYS_COUNT_AT_1 ? 1 : 2
         let keys = (args.get(at) !? "0").to_uint() !? 0
         first = at + 1
-        end = first + keys
+        end = first.checked_add(keys) !? count
         if kind == KEYS_DEST_COUNT {
             // The destination key counts too
             let slot = key_slot(args.get(1) !? "")

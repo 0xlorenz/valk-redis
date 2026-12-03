@@ -3,6 +3,7 @@ extend Connection {
     /// Starts a transaction. Commands added with `queue` are kept by the server until `exec`.
     + fn multi() !Error {
         this.run(.{ "MULTI" }) !>
+        this.in_transaction = true
     }
 
     /// Adds a command to the open transaction.
@@ -19,14 +20,30 @@ extend Connection {
     /// has to be retried is told apart from one that ran. A command that failed is an `error`
     /// value in the result; the commands around it still ran, as Redis has no rollback.
     + fn exec() ?Array[Value] !Error {
-        let reply = this.run(.{ "EXEC" }) !>
+        let reply = this.run(.{ "EXEC" }) ! {
+            if E is .server {
+                this.in_transaction = false
+                this.watching = false
+            }
+            throw E
+        }
+        this.in_transaction = false
+        this.watching = false
         if reply.is_null() : return null
         return reply.to_array()
     }
 
     /// Throws away the queued commands.
     + fn discard() !Error {
-        this.run(.{ "DISCARD" }) !>
+        this.run(.{ "DISCARD" }) ! {
+            if E is .server {
+                this.in_transaction = false
+                this.watching = false
+            }
+            throw E
+        }
+        this.in_transaction = false
+        this.watching = false
     }
 
     /// Watches keys for the next transaction: when any of them changes before `exec`, the
@@ -36,10 +53,12 @@ extend Connection {
         let args = Array[String]{ "WATCH" }
         args.append_many(keys)
         this.run(args) !>
+        this.watching = true
     }
 
     /// Stops watching every watched key.
     + fn unwatch() !Error {
         this.run(.{ "UNWATCH" }) !>
+        this.watching = false
     }
 }

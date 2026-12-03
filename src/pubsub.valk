@@ -19,6 +19,13 @@ trait PublishCommands {
     + fn publish(channel: String, message: String) uint !Error {
         return (this.run(.{ "PUBLISH", channel, message }) !>).to_uint()
     }
+
+    /// Publishes a message to a sharded channel and returns how many subscribers received it.
+    ///
+    /// Needs Redis 7.0 or newer. On a cluster, the command is routed to the slot of `channel`.
+    + fn spublish(channel: String, message: String) uint !Error {
+        return (this.run(.{ "SPUBLISH", channel, message }) !>).to_uint()
+    }
 }
 
 extend Connection {
@@ -29,19 +36,31 @@ extend Connection {
     /// until it has unsubscribed from everything, so a program that also runs other commands
     /// needs a second connection for them. RESP3 has no such restriction.
     + fn subscribe(channels: Array[String]) !Error {
-        this.subscribe_command("SUBSCRIBE", channels) !>
+        if channels.length == 0 : return
+        this.subscribe_command("SUBSCRIBE", "subscribe", channels) !>
     }
     /// Subscribes to channels matching glob patterns such as `news.*`.
     + fn psubscribe(patterns: Array[String]) !Error {
-        this.subscribe_command("PSUBSCRIBE", patterns) !>
+        if patterns.length == 0 : return
+        this.subscribe_command("PSUBSCRIBE", "psubscribe", patterns) !>
+    }
+    /// Subscribes to sharded channels. Needs Redis 7.0 or newer.
+    + fn ssubscribe(channels: Array[String]) !Error {
+        if channels.length == 0 : return
+        this.subscribe_command("SSUBSCRIBE", "ssubscribe", channels) !>
     }
     /// Unsubscribes from channels, or from every channel when none are given.
     + fn unsubscribe(channels: Array[String] (.{})) !Error {
-        this.subscribe_command("UNSUBSCRIBE", channels) !>
+        this.subscribe_command("UNSUBSCRIBE", "unsubscribe", channels) !>
     }
     /// Unsubscribes from patterns, or from every pattern when none are given.
     + fn punsubscribe(patterns: Array[String] (.{})) !Error {
-        this.subscribe_command("PUNSUBSCRIBE", patterns) !>
+        this.subscribe_command("PUNSUBSCRIBE", "punsubscribe", patterns) !>
+    }
+    /// Unsubscribes from sharded channels, or from every sharded channel when none are given.
+    /// Needs Redis 7.0 or newer.
+    + fn sunsubscribe(channels: Array[String] (.{})) !Error {
+        this.subscribe_command("SUNSUBSCRIBE", "sunsubscribe", channels) !>
     }
 
     /// Waits for the next message on the channels this connection is subscribed to.
@@ -68,6 +87,7 @@ extend Connection {
                     if !arrived : return null
                 }
                 let value = this.read_value(0) !>
+                this.maybe_shrink_in()
                 let message = this.handle_message(value)
                 if isset(message) : return message
                 continue
@@ -87,7 +107,8 @@ extend Connection {
         let write_timeout = this.con.write_timeout_ms
         this.con.set_timeouts(timeout_ms, write_timeout)
         let arrived = true
-        this.fill() ! {
+        // Timeout before any bytes of a frame arrived does not desync the stream
+        this.fill(false) ! {
             this.con.set_timeouts(read_timeout, write_timeout)
             if E is .timeout : return false
             throw E
@@ -115,33 +136,76 @@ extend Connection {
                 data: (value.get(3) !? Value.null()).to_string()
             }
         }
-        if kind == "subscribe" || kind == "unsubscribe" || kind == "psubscribe" || kind == "punsubscribe" || kind == "ssubscribe" || kind == "sunsubscribe" {
-            this.subscriptions = (value.get(2) !? Value.null()).to_uint()
+        let target = value.get(1) !? Value.null()
+        if kind == "subscribe" {
+            if !target.is_null() : this.subscribed_channels.set(target.to_string(), true)
+            this.update_subscriptions()
+        } else if kind == "unsubscribe" {
+            if target.is_null() : this.subscribed_channels.clear()
+            else : this.subscribed_channels.remove(target.to_string())
+            this.update_subscriptions()
+        } else if kind == "psubscribe" {
+            if !target.is_null() : this.subscribed_patterns.set(target.to_string(), true)
+            this.update_subscriptions()
+        } else if kind == "punsubscribe" {
+            if target.is_null() : this.subscribed_patterns.clear()
+            else : this.subscribed_patterns.remove(target.to_string())
+            this.update_subscriptions()
+        } else if kind == "ssubscribe" {
+            if !target.is_null() : this.subscribed_sharded.set(target.to_string(), true)
+            this.update_subscriptions()
+        } else if kind == "sunsubscribe" {
+            if target.is_null() : this.subscribed_sharded.clear()
+            else : this.subscribed_sharded.remove(target.to_string())
+            this.update_subscriptions()
         }
         return null
     }
 
+    fn update_subscriptions() {
+        this.subscriptions = this.subscribed_channels.length + this.subscribed_patterns.length + this.subscribed_sharded.length
+    }
+
     // Sends a subscribe or unsubscribe command and reads its confirmations
-    fn subscribe_command(command: String, channels: Array[String]) !Error {
+    fn subscribe_command(command: String, confirm_kind: String, channels: Array[String]) !Error {
         if this.closed : throw .closed("The connection is closed")
-        let args = Array[String]{ command }
-        args.append_many(channels)
-        this.write_command(args)
+        this.write_array_header(1 + channels.length)
+        this.write_bulk_str(command)
+        each channels as ch {
+            this.write_bulk_str(ch)
+        }
         this.flush() !>
-        // The server confirms every channel separately; an unsubscribe without channels
-        // confirms every subscription this connection had, or once when it had none
-        let expected = channels.length > 0 ? channels.length : (this.subscriptions > 0 ? this.subscriptions : 1)
+        // The server confirms every channel separately; an unsubscribe without arguments
+        // confirms every subscription of THAT kind (channels, patterns, or sharded), or once
+        // when there were none of that kind.
+        let expected: uint = channels.length
+        if expected == 0 {
+            if confirm_kind == "unsubscribe" {
+                expected = this.subscribed_channels.length
+            } else if confirm_kind == "punsubscribe" {
+                expected = this.subscribed_patterns.length
+            } else if confirm_kind == "sunsubscribe" {
+                expected = this.subscribed_sharded.length
+            }
+            if expected == 0 : expected = 1
+        }
         let seen: uint = 0
         while seen < expected {
             let value = this.read_value(0) !>
             if value.type == TYPE.error : throw_reply_error(value)
+            let kind = value.is_array() ? (value.get(0) !? Value.null()).to_string() : ""
             let message = this.handle_message(value)
             if isset(message) {
                 // A message published before the confirmation arrived
-                this.pushes.append(value)
+                this.enqueue_push(value)
                 continue
             }
-            seen++
+            if kind == confirm_kind {
+                seen++
+            } else if value.type == TYPE.push {
+                this.enqueue_push(value)
+            }
         }
+        this.maybe_shrink_in()
     }
 }

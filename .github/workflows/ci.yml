@@ -9,7 +9,7 @@ on:
     branches: [ main ]
 
 env:
-  VALK_VERSION: "0.8.10"
+  VALK_VERSION: "0.9.1"
 
 jobs:
   test:
@@ -30,6 +30,9 @@ jobs:
 
       - name: Install valk
         run: vman use "$VALK_VERSION"
+
+      - name: Lint the sources
+        run: make lint
 
       - name: Start the Redis servers
         run: ./tests/server.sh up

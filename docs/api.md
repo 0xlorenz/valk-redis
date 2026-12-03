@@ -40,11 +40,25 @@ Namespaces: [main](#main)
 + fn connect_with(config: Config) Connection !Error
 // Returns the cluster hash slot of a key: CRC16 of the key modulo 16384.
 + fn key_slot(key: String) uint
-// Returns the replicas of the primary, as `host:port`, for reads that may be a moment behind.
+// Zero-copy variant of `key_slot` operating directly on a byte slice.
++ fn key_slot_bytes(key: local &[u8]) uint
+// Returns the replicas of the primary, as `host:port` (or `[ipv6]:port`), for reads that may be a moment behind.
 + fn sentinel_replicas(config: SentinelConfig) Array[String] !Error
 ```
 
 ## Classes for 'main'
+
+```js
+// The result of `xautoclaim`: the cursor for the next scan, the claimed entries, and any IDs that were deleted from the stream and removed from the PEL.
++ class AutoClaimResult {
+    // Entry IDs that no longer existed in the stream and were dropped from the PEL (Redis 7.0+).
+    + deleted_ids: Array[String]
+    // Entries claimed for the consumer (with empty `fields` when `just_id` was true).
+    + entries: Array[StreamEntry]
+    // Cursor ID to pass as `start` in the next `xautoclaim` call (`"0-0"` when done).
+    + next_id: String
+}
+```
 
 ```js
 // A `Connection` or a `Cluster`: something that runs commands.
@@ -64,6 +78,8 @@ Namespaces: [main](#main)
 
     // Appends to a key and returns the new length.
     + fn append(key: String, value: String) uint !Error
+    // Blocking variant of `lmove`. Waits up to `timeout_seconds` (0 waits forever) for an element to become available in `source`. Needs Redis 6.2 or newer.
+    + fn blmove(source: String, destination: String, from_left: bool (true), to_left: bool (true), timeout_seconds: float (0)) ?String !Error
     // Waits for a value at the head of a list and takes it off.
     + fn blpop(key: String, timeout_seconds: uint (0)) ?String !Error
     // Waits for a value at the head of any of `keys`, in the order given.
@@ -72,7 +88,7 @@ Namespaces: [main](#main)
     + fn brpop(key: String, timeout_seconds: uint (0)) ?String !Error
     // Waits for a value at the tail of any of `keys`, in the order given.
     + fn brpop_many(keys: Array[String], timeout_seconds: uint (0)) ?Array[String] !Error
-    // Closes the idle connections to every node. Connections that are handed out close when they come back.
+    // Closes the pools to every node. Connections that are handed out close when they come back.
     + fn close() void
     // Takes a connection to the primary of `key` out of its pool, for what needs one connection for several commands: a transaction, a blocking command or a subscription. Give it back with `put`.
     + fn connection_for(key: String) Connection !Error
@@ -95,17 +111,25 @@ Namespaces: [main](#main)
     // Returns how many of `keys` exist. A key present several times counts each time.
     + fn exists_many(keys: Array[String]) uint !Error
     // Gives a key a lifetime in seconds and returns whether it was set.
-    + fn expire(key: String, seconds: uint) bool !Error
+    + fn expire(key: String, seconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
     // Makes a key expire at a Unix time in seconds.
-    + fn expire_at(key: String, unix_seconds: uint) bool !Error
+    + fn expire_at(key: String, unix_seconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
     // Removes every key from every primary; a cluster has one database, so this is `flushdb`.
     + fn flushall() void !Error
     // Removes every key from every primary.
     + fn flushdb() void !Error
     // Returns the value of a key, or null when it does not exist.
     + fn get(key: String) ?String !Error
+    // Zero-copy `GET` taking a byte slice key, routed by `key_slot_bytes(key)`.
+    + fn get_bytes(key: local &[u8]) ?ByteBuffer !Error
+    // Buffer-reusing `GET` routed to the cluster slot of `key`.
+    + fn get_into(key: local &[u8], out: ByteBuffer) bool !Error
+    // Streams the value of `key` directly from the owning cluster node into `out` in O(64KB) memory. Follows `MOVED` / `ASK` redirects before writing any bytes to `out`.
+    + fn get_stream(key: local &[u8], out: Writer) ?uint !Error
     // Returns a key and deletes it. Needs Redis 6.2 or newer.
     + fn getdel(key: String) ?String !Error
+    // Returns the value of a key and optionally updates or removes its expiration.
+    + fn getex(key: String, expire_seconds: uint (0), expire_ms: uint (0), expire_at_seconds: uint (0), expire_at_ms: uint (0), persist: bool (false)) ?String !Error
     // Sets a key and returns what it held before.
     + fn getset(key: String, value: String) ?String !Error
     // Removes one field of a hash and returns whether it existed.
@@ -130,6 +154,8 @@ Namespaces: [main](#main)
     + fn hmget(key: String, fields: Array[String]) Array[?String] !Error
     // Reads one page of a hash, as fields with their values.
     + fn hscan(key: String, cursor: uint (0), pattern: String (""), count: uint (0)) (uint, Map[String]) !Error
+    // Walks every field and value of a hash, a page at a time.
+    + fn hscan_iter(key: String, pattern: String (""), count: uint (0)) HashScanIterator
     // Sets one field of a hash and returns whether the field is new.
     + fn hset(key: String, field: String, value: String) bool !Error
     // Sets several fields of a hash and returns how many of them are new.
@@ -150,8 +176,12 @@ Namespaces: [main](#main)
     + fn lindex(key: String, index: int) ?String !Error
     // Returns how many values a list holds.
     + fn llen(key: String) uint !Error
+    // Atomically pops an element from `source` (`LEFT` when `from_left`, `RIGHT` otherwise) and pushes it to `destination` (`LEFT` when `to_left`, `RIGHT` otherwise).
+    + fn lmove(source: String, destination: String, from_left: bool (true), to_left: bool (true)) ?String !Error
     // Takes the first value off a list, or null when it is empty.
     + fn lpop(key: String) ?String !Error
+    // Takes up to `count` values off the head of a list. Needs Redis 6.2 or newer.
+    + fn lpop_many(key: String, count: uint) Array[String] !Error
     // Adds a value at the head of a list and returns its new length.
     + fn lpush(key: String, value: String) uint !Error
     // Adds several values at the head of a list, the last one ending up first.
@@ -168,10 +198,14 @@ Namespaces: [main](#main)
     + fn mget(keys: Array[String]) Array[?String] !Error
     // Sets several keys at once.
     + fn mset(values: Map[String]) void !Error
+    // Sets several keys at once only if none of them exist, returning whether they were written.
+    + fn msetnx(values: Map[String]) bool !Error
     // Removes the lifetime of a key, so that it stays until it is deleted.
     + fn persist(key: String) bool !Error
     // Gives a key a lifetime in milliseconds and returns whether it was set.
-    + fn pexpire(key: String, milliseconds: uint) bool !Error
+    + fn pexpire(key: String, milliseconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
+    // Makes a key expire at a Unix time in milliseconds.
+    + fn pexpire_at(key: String, unix_ms: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
     // Sends `PING` to every primary and returns whether all of them answered.
     + fn ping() bool
     // Starts a pipeline: commands are sent per node in one go.
@@ -194,6 +228,8 @@ Namespaces: [main](#main)
     + fn rename_nx(key: String, to: String) bool !Error
     // Takes the last value off a list, or null when it is empty.
     + fn rpop(key: String) ?String !Error
+    // Takes up to `count` values off the tail of a list. Needs Redis 6.2 or newer.
+    + fn rpop_many(key: String, count: uint) Array[String] !Error
     // Takes the last value off one list and puts it at the head of another.
     + fn rpoplpush(key: String, to: String) ?String !Error
     // Adds a value at the tail of a list and returns its new length.
@@ -222,6 +258,8 @@ Namespaces: [main](#main)
     + fn sdiffstore(to: String, keys: Array[String]) uint !Error
     // Sets the value of a key and returns whether it was written.
     + fn set(key: String, value: String, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error
+    // Zero-copy `SET` taking byte slices directly, routed by `key_slot_bytes(key)`.
+    + fn set_bytes(key: local &[u8], value: local &[u8], expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error
     // Sets a key with a lifetime in seconds.
     + fn setex(key: String, value: String, seconds: uint) void !Error
     // Sets a key only when it does not exist yet, and returns whether it was written.
@@ -234,10 +272,16 @@ Namespaces: [main](#main)
     + fn sismember(key: String, member: String) bool !Error
     // Returns every member of a set, in no particular order.
     + fn smembers(key: String) Array[String] !Error
+    // Returns whether each of `members` is in the set, in the same order. Needs Redis 6.2 or newer.
+    + fn smismember(key: String, members: Array[String]) Array[bool] !Error
     // Moves a member from one set to another and returns whether it was there.
     + fn smove(key: String, to: String, member: String) bool !Error
     // Takes a random member off a set, or null when it is empty.
     + fn spop(key: String) ?String !Error
+    // Takes up to `count` random members off a set.
+    + fn spop_many(key: String, count: uint) Array[String] !Error
+    // Publishes a message to a sharded channel and returns how many subscribers received it.
+    + fn spublish(channel: String, message: String) uint !Error
     // Returns a random member without removing it, or null when the set is empty.
     + fn srandmember(key: String) ?String !Error
     // Returns `count` random members without removing them. A negative `count` may return the same member several times.
@@ -260,22 +304,34 @@ Namespaces: [main](#main)
     + fn ttl(key: String) int !Error
     // Returns the type of a key: `string`, `list`, `set`, `zset`, `hash`, `stream`, or `none` when it does not exist.
     + fn type_of(key: String) String !Error
+    // Removes a key asynchronously in the background and returns whether it existed.
+    + fn unlink(key: String) bool !Error
+    // Removes several keys asynchronously in the background and returns how many existed.
+    + fn unlink_many(keys: Array[String]) uint !Error
     // Acknowledges entries, so that the group stops counting them as pending.
     + fn xack(key: String, group: String, ids: Array[String]) uint !Error
     // Adds an entry to a stream and returns its id.
     + fn xadd(key: String, fields: Map[String], id: String ("*"), maxlen: uint (0), approximate: bool (true)) String !Error
+    // Scans the PEL starting at `start` and transfers ownership of entries idle for at least `min_idle_ms` to `consumer`. Needs Redis 6.2 or newer.
+    + fn xautoclaim(key: String, group: String, consumer: String, min_idle_ms: uint, start: String ("0-0"), count: uint (0), just_id: bool (false)) AutoClaimResult !Error
     // Takes pending entries over for another consumer, when the one that holds them has not acknowledged them for `min_idle_ms`.
     + fn xclaim(key: String, group: String, consumer: String, min_idle_ms: uint, ids: Array[String]) Array[StreamEntry] !Error
     // Removes an entry and returns whether it was there.
     + fn xdel(key: String, id: String) bool !Error
+    // Removes several entries from a stream and returns how many existed.
+    + fn xdel_many(key: String, ids: Array[String]) uint !Error
     // Creates a consumer group on a stream.
     + fn xgroup_create(key: String, group: String, id: String ("$"), create_stream: bool (true)) bool !Error
+    // Removes a consumer from a consumer group and returns how many pending entries it held.
+    + fn xgroup_delconsumer(key: String, group: String, consumer: String) uint !Error
     // Removes a consumer group and returns whether it was there.
     + fn xgroup_destroy(key: String, group: String) bool !Error
     // Returns how many entries a stream holds.
     + fn xlen(key: String) uint !Error
     // Returns what a group still owes: how many entries are pending, and who holds them.
     + fn xpending(key: String, group: String) PendingSummary !Error
+    // Returns detailed pending entries in `[start, end]` for a consumer group, up to `count`.
+    + fn xpending_range(key: String, group: String, start: String ("-"), end: String ("+"), count: uint (10), consumer: String (""), min_idle_ms: uint (0)) Array[PendingEntry] !Error
     // Returns the entries between two ids, oldest first.
     + fn xrange(key: String, start: String ("-"), end: String ("+"), count: uint (0)) Array[StreamEntry] !Error
     // Reads entries added after the ids given, from one or more streams.
@@ -285,7 +341,9 @@ Namespaces: [main](#main)
     // Returns the entries between two ids, newest first. `start` is the higher id here.
     + fn xrevrange(key: String, start: String ("+"), end: String ("-"), count: uint (0)) Array[StreamEntry] !Error
     // Trims a stream to `maxlen` entries and returns how many were removed.
-    + fn xtrim(key: String, maxlen: uint, approximate: bool (true)) uint !Error
+    + fn xtrim(key: String, maxlen: uint, approximate: bool (true), limit: uint (0)) uint !Error
+    // Trims entries with IDs lower than `min_id` and returns how many were removed.
+    + fn xtrim_minid(key: String, min_id: String, approximate: bool (true), limit: uint (0)) uint !Error
     // Adds a member to a sorted set, or changes its score, and returns whether it is new.
     + fn zadd(key: String, score: float, member: String) bool !Error
     // Adds several members with their scores and returns how many are new.
@@ -296,16 +354,24 @@ Namespaces: [main](#main)
     + fn zcount(key: String, min: String ("-inf"), max: String ("+inf")) uint !Error
     // Adds `amount` to the score of a member and returns its new score.
     + fn zincr_by(key: String, amount: float, member: String) float !Error
+    // Computes the intersection of `keys`, stores it in `to`, and returns the resulting cardinality.
+    + fn zinterstore(to: String, keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) uint !Error
+    // Returns the scores of several members; a missing member becomes null. Needs Redis 6.2 or newer.
+    + fn zmscore(key: String, members: Array[String]) Array[?float] !Error
     // Takes the member with the highest score off the set, or null when it is empty.
     + fn zpopmax(key: String) ?ScoredMember !Error
+    // Takes up to `count` members with the highest scores off the set.
+    + fn zpopmax_many(key: String, count: uint) Array[ScoredMember] !Error
     // Takes the member with the lowest score off the set, or null when it is empty.
     + fn zpopmin(key: String) ?ScoredMember !Error
+    // Takes up to `count` members with the lowest scores off the set.
+    + fn zpopmin_many(key: String, count: uint) Array[ScoredMember] !Error
     // Returns the members between two positions, lowest score first.
     + fn zrange(key: String, start: int (0), stop: int (-1), reverse: bool (false)) Array[String] !Error
-    // Returns the members with a score between `min` and `max`, lowest score first.
-    + fn zrange_by_score(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0)) Array[String] !Error
+    // Returns the members with a score between `min` and `max`.
+    + fn zrange_by_score(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0), reverse: bool (false)) Array[String] !Error
     // The same as `zrange_by_score`, with the score of every member.
-    + fn zrange_by_score_with_scores(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0)) Array[ScoredMember] !Error
+    + fn zrange_by_score_with_scores(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0), reverse: bool (false)) Array[ScoredMember] !Error
     // The same as `zrange`, with the score of every member.
     + fn zrange_with_scores(key: String, start: int (0), stop: int (-1), reverse: bool (false)) Array[ScoredMember] !Error
     // Returns the position of a member, counted from the lowest score, or null when it is not in the set.
@@ -322,23 +388,45 @@ Namespaces: [main](#main)
     + fn zrevrank(key: String, member: String) ?uint !Error
     // Reads one page of a sorted set, as members with their scores.
     + fn zscan(key: String, cursor: uint (0), pattern: String (""), count: uint (0)) (uint, Array[ScoredMember]) !Error
+    // Walks every member and score of a sorted set, a page at a time.
+    + fn zscan_iter(key: String, pattern: String (""), count: uint (0)) ZsetScanIterator
     // Returns the score of a member, or null when it is not in the set.
     + fn zscore(key: String, member: String) ?float !Error
+    // Computes the union of `keys`, stores it in `to`, and returns the resulting cardinality.
+    + fn zunionstore(to: String, keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) uint !Error
 }
 ```
 
 ```js
 // Where to find a Redis Cluster, and how to talk to its nodes.
 + class ClusterConfig {
+    // Whether each node pool checks an idle connection with `PING` before handing it out.
+    + check_on_get: bool
+    // Client name sent with `CLIENT SETNAME` on each node connection, or "" to skip.
+    + client_name: String
+    // Maximum size of a single bulk string reply in bytes. 0 removes the limit.
+    + max_bulk_size: uint
     // The greatest number of connections to one node. 0 is no limit.
     + max_connections: uint
+    // Maximum nesting depth of a RESP reply. 0 uses the default (64).
+    + max_depth: uint
     // How many idle connections are kept per node.
     + max_idle: uint
+    // Maximum time an idle connection is kept per node, in milliseconds. 0 is no limit.
+    + max_idle_time_ms: uint
+    // Maximum number of items in a single RESP aggregate. 0 removes the limit.
+    + max_items: uint
+    // Maximum total lifetime of a connection per node, in milliseconds. 0 is no limit.
+    + max_lifetime_ms: uint
+    // Maximum length of a single RESP header/simple-string line in bytes. 0 removes the limit.
+    + max_line_length: uint
+    // Maximum number of queued out-of-band push messages per connection. 0 removes the limit.
+    + max_pushes: uint
     // How many `MOVED` and `ASK` redirects one command may follow.
     + max_redirects: uint
     // How many times a command is sent again after a lost connection, `TRYAGAIN` or `CLUSTERDOWN`.
     + max_retries: uint
-    // Some nodes of the cluster, as `host:port`. One that answers is enough: it tells where the others are.
+    // Some nodes of the cluster, as `host:port` (or `[ipv6]:port`). One that answers is enough: it tells where the others are.
     + nodes: Array[String]
     // The password, or "" for a cluster without one.
     + password: String
@@ -346,6 +434,8 @@ Namespaces: [main](#main)
     + protocol: uint
     // Whether commands that only read go to the replicas of a slot, which may be a moment behind their primary.
     + read_from_replicas: bool
+    // Default socket read timeout after connecting, in milliseconds. 0 waits forever.
+    + read_timeout_ms: uint
     // The wait before the first retry in milliseconds; it doubles with every retry, up to a second.
     + retry_delay_ms: uint
     // How long connecting to a node may take, in milliseconds.
@@ -354,6 +444,10 @@ Namespaces: [main](#main)
     + tls: ?TlsOptions
     // The ACL user name, or "" to log in with the password alone.
     + username: String
+    // How long a node pool waits for a connection when at `max_connections`, in milliseconds.
+    + wait_timeout_ms: uint
+    // Default socket write timeout after connecting, in milliseconds. 0 waits forever.
+    + write_timeout_ms: uint
 }
 ```
 
@@ -374,17 +468,31 @@ Namespaces: [main](#main)
 ```js
 // Everything needed to open a connection.
 + class Config {
+    // Client name sent with `CLIENT SETNAME` during connection setup, or "" to skip.
+    + client_name: String
     // The database to select, 0 being the default one.
     + db: uint
     // Host name or address of the server, or a Unix domain socket path starting with `/`.
     + host: String
+    // Maximum size of a single bulk string reply in bytes. 0 removes the limit.
+    + max_bulk_size: uint
+    // Maximum nesting depth of a RESP reply before it is refused. 0 uses the default (64).
+    + max_depth: uint
+    // Maximum number of items in a single RESP array, set, map, or push. 0 removes the limit.
+    + max_items: uint
+    // Maximum length of a single RESP header/simple-string line in bytes. 0 removes the limit.
+    + max_line_length: uint
+    // Maximum number of queued out-of-band push messages kept before dropping the oldest. 0 removes the limit.
+    + max_pushes: uint
     // The password, or "" for a server without one.
     + password: String
     // Port of the server.
     + port: u32
     // The protocol to speak: 2 or 3.
     + protocol: uint
-    // How long connecting may take, in milliseconds.
+    // Default socket read timeout after connecting, in milliseconds. 0 waits forever.
+    + read_timeout_ms: uint
+    // How long connecting and the initial handshake may take, in milliseconds.
     + timeout_ms: uint
     // TLS settings, or null for a connection without TLS.
     + tls: ?TlsOptions
@@ -392,6 +500,8 @@ Namespaces: [main](#main)
     + unix_socket: String
     // The ACL user name, or "" to log in with the password alone.
     + username: String
+    // Default socket write timeout after connecting, in milliseconds. 0 waits forever.
+    + write_timeout_ms: uint
 }
 ```
 
@@ -399,26 +509,32 @@ Namespaces: [main](#main)
 // A connection to one server.
 + class Connection is Client {
     // Whether `close` was called, or the server closed the connection.
-    ~ closed: bool
+    ~+ closed: bool
     // The settings this connection was opened with.
     + config: Config
     // The database this connection selected.
     ~ db: uint
     // Prints every command and reply when true.
     + debug: bool
+    // Whether a `MULTI` transaction is currently open on this connection.
+    ~+ in_transaction: bool
     // The protocol version in use: 2 or 3.
     ~ protocol: uint
     // Whether the server refused a write with `READONLY`: it is a replica now, as a primary becomes one after a failover. A pool made with `Pool.from_sentinel` drops it.
-    ~ saw_readonly: bool
+    ~+ saw_readonly: bool
     // Server properties reported by `HELLO`, such as `version` and `role`. Empty on RESP2.
     ~ server_info: Map[String]
-    // How many channels and patterns this connection is subscribed to.
+    // How many channels, patterns, and sharded channels this connection is subscribed to.
     ~+ subscriptions: uint
+    // Whether the connection stream may be out of sync after a timeout, protocol error, or partial write.
+    ~+ tainted: bool
     // Whether the connection runs over TLS.
     ~ tls_active: bool
 
     // Appends to a key and returns the new length.
     + fn append(key: String, value: String) uint !Error
+    // Blocking variant of `lmove`. Waits up to `timeout_seconds` (0 waits forever) for an element to become available in `source`. Needs Redis 6.2 or newer.
+    + fn blmove(source: String, destination: String, from_left: bool (true), to_left: bool (true), timeout_seconds: float (0)) ?String !Error
     // Waits for a value at the head of a list and takes it off.
     + fn blpop(key: String, timeout_seconds: uint (0)) ?String !Error
     // Waits for a value at the head of any of `keys`, in the order given.
@@ -456,17 +572,27 @@ Namespaces: [main](#main)
     // Returns how many of `keys` exist. A key present several times counts each time.
     + fn exists_many(keys: Array[String]) uint !Error
     // Gives a key a lifetime in seconds and returns whether it was set.
-    + fn expire(key: String, seconds: uint) bool !Error
+    + fn expire(key: String, seconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
     // Makes a key expire at a Unix time in seconds.
-    + fn expire_at(key: String, unix_seconds: uint) bool !Error
+    + fn expire_at(key: String, unix_seconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
     // Removes every key of every database.
     + fn flushall() void !Error
     // Removes every key of the selected database.
     + fn flushdb() void !Error
     // Returns the value of a key, or null when it does not exist.
     + fn get(key: String) ?String !Error
+    // Zero-copy `GET` taking a byte slice key and returning the reply bytes in a `ByteBuffer` without allocating an intermediate `Value`. Returns null when the key does not exist.
+    + fn get_bytes(key: local &[u8]) ?ByteBuffer !Error
+    // Fixed-buffer `GET`: reads the value of `key` directly into `out` with zero heap allocations.
+    + fn get_in(key: local &[u8], out: local mut &[u8]) ?uint !Error
+    // Buffer-reusing `GET`: appends the value of `key` directly into `out` without allocating an intermediate `Value` or `String`.
+    + fn get_into(key: local &[u8], out: ByteBuffer) bool !Error
+    // Streams the value of `key` directly from the socket into `out` in O(64KB) constant memory, without buffering the entire payload in RAM.
+    + fn get_stream(key: local &[u8], out: Writer) ?uint !Error
     // Returns a key and deletes it. Needs Redis 6.2 or newer.
     + fn getdel(key: String) ?String !Error
+    // Returns the value of a key and optionally updates or removes its expiration.
+    + fn getex(key: String, expire_seconds: uint (0), expire_ms: uint (0), expire_at_seconds: uint (0), expire_at_ms: uint (0), persist: bool (false)) ?String !Error
     // Sets a key and returns what it held before.
     + fn getset(key: String, value: String) ?String !Error
     // Removes one field of a hash and returns whether it existed.
@@ -491,6 +617,8 @@ Namespaces: [main](#main)
     + fn hmget(key: String, fields: Array[String]) Array[?String] !Error
     // Reads one page of a hash, as fields with their values.
     + fn hscan(key: String, cursor: uint (0), pattern: String (""), count: uint (0)) (uint, Map[String]) !Error
+    // Walks every field and value of a hash, a page at a time.
+    + fn hscan_iter(key: String, pattern: String (""), count: uint (0)) HashScanIterator
     // Sets one field of a hash and returns whether the field is new.
     + fn hset(key: String, field: String, value: String) bool !Error
     // Sets several fields of a hash and returns how many of them are new.
@@ -513,8 +641,12 @@ Namespaces: [main](#main)
     + fn lindex(key: String, index: int) ?String !Error
     // Returns how many values a list holds.
     + fn llen(key: String) uint !Error
+    // Atomically pops an element from `source` (`LEFT` when `from_left`, `RIGHT` otherwise) and pushes it to `destination` (`LEFT` when `to_left`, `RIGHT` otherwise).
+    + fn lmove(source: String, destination: String, from_left: bool (true), to_left: bool (true)) ?String !Error
     // Takes the first value off a list, or null when it is empty.
     + fn lpop(key: String) ?String !Error
+    // Takes up to `count` values off the head of a list. Needs Redis 6.2 or newer.
+    + fn lpop_many(key: String, count: uint) Array[String] !Error
     // Adds a value at the head of a list and returns its new length.
     + fn lpush(key: String, value: String) uint !Error
     // Adds several values at the head of a list, the last one ending up first.
@@ -531,6 +663,8 @@ Namespaces: [main](#main)
     + fn mget(keys: Array[String]) Array[?String] !Error
     // Sets several keys at once.
     + fn mset(values: Map[String]) void !Error
+    // Sets several keys at once only if none of them exist, returning whether they were written.
+    + fn msetnx(values: Map[String]) bool !Error
     // Starts a transaction. Commands added with `queue` are kept by the server until `exec`.
     + fn multi() void !Error
     // Waits for the next message on the channels this connection is subscribed to.
@@ -538,7 +672,9 @@ Namespaces: [main](#main)
     // Removes the lifetime of a key, so that it stays until it is deleted.
     + fn persist(key: String) bool !Error
     // Gives a key a lifetime in milliseconds and returns whether it was set.
-    + fn pexpire(key: String, milliseconds: uint) bool !Error
+    + fn pexpire(key: String, milliseconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
+    // Makes a key expire at a Unix time in milliseconds.
+    + fn pexpire_at(key: String, unix_ms: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
     // Sends `PING` and returns whether the server answered.
     + fn ping() bool
     // Starts a pipeline on this connection.
@@ -561,6 +697,8 @@ Namespaces: [main](#main)
     + fn rename_nx(key: String, to: String) bool !Error
     // Takes the last value off a list, or null when it is empty.
     + fn rpop(key: String) ?String !Error
+    // Takes up to `count` values off the tail of a list. Needs Redis 6.2 or newer.
+    + fn rpop_many(key: String, count: uint) Array[String] !Error
     // Takes the last value off one list and puts it at the head of another.
     + fn rpoplpush(key: String, to: String) ?String !Error
     // Adds a value at the tail of a list and returns its new length.
@@ -569,6 +707,10 @@ Namespaces: [main](#main)
     + fn rpush_many(key: String, values: Array[String]) uint !Error
     // Runs one command and returns its reply, for commands this package has no method for.
     + fn run(args: Array[String]) Value !Error
+    // Runs a command given as byte slices, avoiding `Array[String]` and `String` allocations for arguments. An error reply throws `server`.
+    + fn run_bytes(args: local &[local &[u8]]) Value !Error
+    // The same as `run_bytes`, but an error reply is returned as a `Value` of type `error` instead of thrown.
+    + fn run_bytes_raw(args: local &[local &[u8]]) Value !Error
     // The same as `run`, but an error reply is returned as a `Value` of type `error` instead of thrown.
     + fn run_raw(args: Array[String]) Value !Error
     // Adds a member to a set and returns whether it is new.
@@ -595,6 +737,10 @@ Namespaces: [main](#main)
     + fn server_version() String !Error
     // Sets the value of a key and returns whether it was written.
     + fn set(key: String, value: String, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error
+    // Zero-copy `SET` taking byte slices directly, avoiding argument allocations and intermediate `Value` parsing.
+    + fn set_bytes(key: local &[u8], value: local &[u8], expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error
+    // Streams exactly `length` bytes from `reader` directly to the server as the value of `key` in O(64KB) constant memory.
+    + fn set_stream(key: local &[u8], reader: Reader, length: uint, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error
     // Sets the socket read and write timeouts in milliseconds; 0 waits forever (the default).
     + fn set_timeouts(read_timeout_ms: uint, write_timeout_ms: uint) void
     // Sets a key with a lifetime in seconds.
@@ -609,10 +755,16 @@ Namespaces: [main](#main)
     + fn sismember(key: String, member: String) bool !Error
     // Returns every member of a set, in no particular order.
     + fn smembers(key: String) Array[String] !Error
+    // Returns whether each of `members` is in the set, in the same order. Needs Redis 6.2 or newer.
+    + fn smismember(key: String, members: Array[String]) Array[bool] !Error
     // Moves a member from one set to another and returns whether it was there.
     + fn smove(key: String, to: String, member: String) bool !Error
     // Takes a random member off a set, or null when it is empty.
     + fn spop(key: String) ?String !Error
+    // Takes up to `count` random members off a set.
+    + fn spop_many(key: String, count: uint) Array[String] !Error
+    // Publishes a message to a sharded channel and returns how many subscribers received it.
+    + fn spublish(channel: String, message: String) uint !Error
     // Returns a random member without removing it, or null when the set is empty.
     + fn srandmember(key: String) ?String !Error
     // Returns `count` random members without removing them. A negative `count` may return the same member several times.
@@ -625,6 +777,8 @@ Namespaces: [main](#main)
     + fn sscan(key: String, cursor: uint (0), pattern: String (""), count: uint (0)) (uint, Array[String]) !Error
     // Walks every member of a set, a page at a time.
     + fn sscan_iter(key: String, pattern: String (""), count: uint (0)) ScanIterator
+    // Subscribes to sharded channels. Needs Redis 7.0 or newer.
+    + fn ssubscribe(channels: Array[String]) void !Error
     // Returns the length of the value of a key, or 0 when it does not exist.
     + fn strlen(key: String) uint !Error
     // Subscribes to channels. Read what arrives with `next_message`.
@@ -633,12 +787,18 @@ Namespaces: [main](#main)
     + fn sunion(keys: Array[String]) Array[String] !Error
     // Stores the members of all of `keys` in `to` and returns how many there are.
     + fn sunionstore(to: String, keys: Array[String]) uint !Error
+    // Unsubscribes from sharded channels, or from every sharded channel when none are given. Needs Redis 7.0 or newer.
+    + fn sunsubscribe(channels: Array[String] (.{})) void !Error
     // Returns the Unix time of the server in seconds.
     + fn time() uint !Error
     // Returns the seconds a key still has to live, -1 when it has no lifetime and -2 when it does not exist.
     + fn ttl(key: String) int !Error
     // Returns the type of a key: `string`, `list`, `set`, `zset`, `hash`, `stream`, or `none` when it does not exist.
     + fn type_of(key: String) String !Error
+    // Removes a key asynchronously in the background and returns whether it existed.
+    + fn unlink(key: String) bool !Error
+    // Removes several keys asynchronously in the background and returns how many existed.
+    + fn unlink_many(keys: Array[String]) uint !Error
     // Unsubscribes from channels, or from every channel when none are given.
     + fn unsubscribe(channels: Array[String] (.{})) void !Error
     // Stops watching every watched key.
@@ -649,18 +809,26 @@ Namespaces: [main](#main)
     + fn xack(key: String, group: String, ids: Array[String]) uint !Error
     // Adds an entry to a stream and returns its id.
     + fn xadd(key: String, fields: Map[String], id: String ("*"), maxlen: uint (0), approximate: bool (true)) String !Error
+    // Scans the PEL starting at `start` and transfers ownership of entries idle for at least `min_idle_ms` to `consumer`. Needs Redis 6.2 or newer.
+    + fn xautoclaim(key: String, group: String, consumer: String, min_idle_ms: uint, start: String ("0-0"), count: uint (0), just_id: bool (false)) AutoClaimResult !Error
     // Takes pending entries over for another consumer, when the one that holds them has not acknowledged them for `min_idle_ms`.
     + fn xclaim(key: String, group: String, consumer: String, min_idle_ms: uint, ids: Array[String]) Array[StreamEntry] !Error
     // Removes an entry and returns whether it was there.
     + fn xdel(key: String, id: String) bool !Error
+    // Removes several entries from a stream and returns how many existed.
+    + fn xdel_many(key: String, ids: Array[String]) uint !Error
     // Creates a consumer group on a stream.
     + fn xgroup_create(key: String, group: String, id: String ("$"), create_stream: bool (true)) bool !Error
+    // Removes a consumer from a consumer group and returns how many pending entries it held.
+    + fn xgroup_delconsumer(key: String, group: String, consumer: String) uint !Error
     // Removes a consumer group and returns whether it was there.
     + fn xgroup_destroy(key: String, group: String) bool !Error
     // Returns how many entries a stream holds.
     + fn xlen(key: String) uint !Error
     // Returns what a group still owes: how many entries are pending, and who holds them.
     + fn xpending(key: String, group: String) PendingSummary !Error
+    // Returns detailed pending entries in `[start, end]` for a consumer group, up to `count`.
+    + fn xpending_range(key: String, group: String, start: String ("-"), end: String ("+"), count: uint (10), consumer: String (""), min_idle_ms: uint (0)) Array[PendingEntry] !Error
     // Returns the entries between two ids, oldest first.
     + fn xrange(key: String, start: String ("-"), end: String ("+"), count: uint (0)) Array[StreamEntry] !Error
     // Reads entries added after the ids given, from one or more streams.
@@ -670,7 +838,9 @@ Namespaces: [main](#main)
     // Returns the entries between two ids, newest first. `start` is the higher id here.
     + fn xrevrange(key: String, start: String ("+"), end: String ("-"), count: uint (0)) Array[StreamEntry] !Error
     // Trims a stream to `maxlen` entries and returns how many were removed.
-    + fn xtrim(key: String, maxlen: uint, approximate: bool (true)) uint !Error
+    + fn xtrim(key: String, maxlen: uint, approximate: bool (true), limit: uint (0)) uint !Error
+    // Trims entries with IDs lower than `min_id` and returns how many were removed.
+    + fn xtrim_minid(key: String, min_id: String, approximate: bool (true), limit: uint (0)) uint !Error
     // Adds a member to a sorted set, or changes its score, and returns whether it is new.
     + fn zadd(key: String, score: float, member: String) bool !Error
     // Adds several members with their scores and returns how many are new.
@@ -681,16 +851,24 @@ Namespaces: [main](#main)
     + fn zcount(key: String, min: String ("-inf"), max: String ("+inf")) uint !Error
     // Adds `amount` to the score of a member and returns its new score.
     + fn zincr_by(key: String, amount: float, member: String) float !Error
+    // Computes the intersection of `keys`, stores it in `to`, and returns the resulting cardinality.
+    + fn zinterstore(to: String, keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) uint !Error
+    // Returns the scores of several members; a missing member becomes null. Needs Redis 6.2 or newer.
+    + fn zmscore(key: String, members: Array[String]) Array[?float] !Error
     // Takes the member with the highest score off the set, or null when it is empty.
     + fn zpopmax(key: String) ?ScoredMember !Error
+    // Takes up to `count` members with the highest scores off the set.
+    + fn zpopmax_many(key: String, count: uint) Array[ScoredMember] !Error
     // Takes the member with the lowest score off the set, or null when it is empty.
     + fn zpopmin(key: String) ?ScoredMember !Error
+    // Takes up to `count` members with the lowest scores off the set.
+    + fn zpopmin_many(key: String, count: uint) Array[ScoredMember] !Error
     // Returns the members between two positions, lowest score first.
     + fn zrange(key: String, start: int (0), stop: int (-1), reverse: bool (false)) Array[String] !Error
-    // Returns the members with a score between `min` and `max`, lowest score first.
-    + fn zrange_by_score(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0)) Array[String] !Error
+    // Returns the members with a score between `min` and `max`.
+    + fn zrange_by_score(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0), reverse: bool (false)) Array[String] !Error
     // The same as `zrange_by_score`, with the score of every member.
-    + fn zrange_by_score_with_scores(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0)) Array[ScoredMember] !Error
+    + fn zrange_by_score_with_scores(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0), reverse: bool (false)) Array[ScoredMember] !Error
     // The same as `zrange`, with the score of every member.
     + fn zrange_with_scores(key: String, start: int (0), stop: int (-1), reverse: bool (false)) Array[ScoredMember] !Error
     // Returns the position of a member, counted from the lowest score, or null when it is not in the set.
@@ -707,8 +885,12 @@ Namespaces: [main](#main)
     + fn zrevrank(key: String, member: String) ?uint !Error
     // Reads one page of a sorted set, as members with their scores.
     + fn zscan(key: String, cursor: uint (0), pattern: String (""), count: uint (0)) (uint, Array[ScoredMember]) !Error
+    // Walks every member and score of a sorted set, a page at a time.
+    + fn zscan_iter(key: String, pattern: String (""), count: uint (0)) ZsetScanIterator
     // Returns the score of a member, or null when it is not in the set.
     + fn zscore(key: String, member: String) ?float !Error
+    // Computes the union of `keys`, stores it in `to`, and returns the resulting cardinality.
+    + fn zunionstore(to: String, keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) uint !Error
 }
 ```
 
@@ -732,6 +914,26 @@ Namespaces: [main](#main)
 ```
 
 ```js
+// One field and value returned by `HashScanIterator`.
++ class HashField {
+    // The field name.
+    + field: String
+    // Its value.
+    + value: String
+}
+```
+
+```js
+// Walks the fields and values of a hash, one page at a time.
++ class HashScanIterator {
+    // Collects all remaining fields into a `Map[String]`.
+    + fn all() Map[String] !Error
+    // Returns the next field and value, or null at the end.
+    + fn next() ?HashField !Error
+}
+```
+
+```js
 // A message from a channel this connection is subscribed to.
 + class Message {
     // The channel the message was published to.
@@ -742,6 +944,20 @@ Namespaces: [main](#main)
     + kind: String
     // The pattern that matched, for a `pmessage`, and "" otherwise.
     + pattern: String
+}
+```
+
+```js
+// One pending entry returned by `xpending_range`.
++ class PendingEntry {
+    // The consumer that currently holds the entry.
+    + consumer: String
+    // How many times this entry has been delivered.
+    + deliveries: uint
+    // The stream entry id.
+    + id: String
+    // Milliseconds elapsed since the entry was last delivered.
+    + idle_ms: uint
 }
 ```
 
@@ -765,12 +981,66 @@ Namespaces: [main](#main)
     // How many commands are waiting to be sent.
     ~ count: uint
 
-    // Adds a command. Nothing is sent until `exec`.
+    // Adds a command. Nothing is sent until `exec` or `exec_discard`.
     + fn add(args: Array[String]) Pipeline
+    // Adds a command given as byte slices, avoiding `Array[String]` allocations.
+    + fn add_bytes(args: local &[local &[u8]]) Pipeline
     // Throws away the commands that were added but not sent.
     + fn clear() void
+    // Queues `DECR key`.
+    + fn decr(key: String) Pipeline
+    // Queues `DECRBY key amount`.
+    + fn decr_by(key: String, amount: int) Pipeline
+    // Queues `DEL key`.
+    + fn del(key: String) Pipeline
     // Sends every command added so far and returns their replies in order.
     + fn exec() Array[Value] !Error
+    // Sends every command added so far and drains all replies without allocating `Array[Value]` or `Value` objects.
+    + fn exec_discard() void !Error
+    // Queues `EXPIRE key seconds`.
+    + fn expire(key: String, seconds: uint) Pipeline
+    // Queues `GET key`.
+    + fn get(key: String) Pipeline
+    // Queues `HDEL key field`.
+    + fn hdel(key: String, field: String) Pipeline
+    // Queues `HGET key field`.
+    + fn hget(key: String, field: String) Pipeline
+    // Queues `HGETALL key`.
+    + fn hgetall(key: String) Pipeline
+    // Queues `HSET key field value`.
+    + fn hset(key: String, field: String, value: String) Pipeline
+    // Queues `INCR key`.
+    + fn incr(key: String) Pipeline
+    // Queues `INCRBY key amount`.
+    + fn incr_by(key: String, amount: int) Pipeline
+    // Queues `LPOP key`.
+    + fn lpop(key: String) Pipeline
+    // Queues `LPUSH key value`.
+    + fn lpush(key: String, value: String) Pipeline
+    // Queues `PEXPIRE key milliseconds`.
+    + fn pexpire(key: String, milliseconds: uint) Pipeline
+    // Queues `PING`.
+    + fn ping() Pipeline
+    // Queues `PUBLISH channel message`.
+    + fn publish(channel: String, message: String) Pipeline
+    // Queues `RPOP key`.
+    + fn rpop(key: String) Pipeline
+    // Queues `RPUSH key value`.
+    + fn rpush(key: String, value: String) Pipeline
+    // Queues `SADD key member`.
+    + fn sadd(key: String, member: String) Pipeline
+    // Queues `SET key value` with optional expiry and condition flags.
+    + fn set(key: String, value: String, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) Pipeline
+    // Queues `SET key value` from byte slices directly.
+    + fn set_bytes(key: local &[u8], value: local &[u8], expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) Pipeline
+    // Queues `SREM key member`.
+    + fn srem(key: String, member: String) Pipeline
+    // Queues `UNLINK key`.
+    + fn unlink(key: String) Pipeline
+    // Queues `ZADD key score member`.
+    + fn zadd(key: String, score: float, member: String) Pipeline
+    // Queues `ZREM key member`.
+    + fn zrem(key: String, member: String) Pipeline
 }
 ```
 
@@ -779,6 +1049,8 @@ Namespaces: [main](#main)
 + class Pool {
     // Whether `get` checks an idle connection with a `PING` before handing it out, which costs a round trip and catches a connection the server closed in the meantime.
     + check_on_get: bool
+    // Whether `close` was called on this pool.
+    ~ closed: bool
     // The settings new connections are opened with.
     + config: Config
     // How many connections are handed out at this moment.
@@ -787,6 +1059,10 @@ Namespaces: [main](#main)
     + max_connections: uint
     // How many idle connections are kept. Connections given back beyond this are closed.
     + max_idle: uint
+    // Maximum time an idle connection is kept before being closed, in milliseconds. 0 is no limit.
+    + max_idle_time_ms: uint
+    // Maximum total lifetime of a connection before being closed, in milliseconds. 0 is no limit.
+    + max_lifetime_ms: uint
     // Where the sentinels are, for a pool made with `from_sentinel`; null for a fixed server.
     ~ sentinel: ?SentinelConfig
     // How many connections the pool has: idle plus handed out.
@@ -794,6 +1070,8 @@ Namespaces: [main](#main)
     // How long `get` waits for a connection to come back when the pool is at its limit, in milliseconds. It throws `timeout` after that; 0 waits forever.
     + wait_timeout_ms: uint
 
+    // Closes the pool: closes all idle connections, rejects future `get` calls with `closed`, wakes any waiting callers, and closes checked-out connections when they are returned.
+    + fn close() void
     // Closes every idle connection. Connections that are handed out are left alone and close when they are given back.
     + fn close_idle() void
     // Creates a pool whose connections go to the primary the sentinels name, and that follows a failover.
@@ -804,6 +1082,8 @@ Namespaces: [main](#main)
     + static fn new(config: Config, max_connections: uint (16), max_idle: uint (8)) Pool
     // Gives a connection back.
     + fn put(con: Connection) void
+    // Borrows a connection, runs `action`, and always returns the connection to the pool.
+    + fn with[T](action: fn(Connection)(T !Error)) T !Error
 }
 ```
 
@@ -847,6 +1127,8 @@ Namespaces: [main](#main)
 + class SentinelConfig {
     // Whether the connection is checked with `ROLE` before it is handed back, so that a sentinel that named a replica is not mistaken for the primary.
     + check_role: bool
+    // Client name sent with `CLIENT SETNAME` on the primary connection, or "" to skip.
+    + client_name: String
     // The database to select on the primary.
     + db: uint
     // The name the sentinels watch the primary under.
@@ -855,16 +1137,24 @@ Namespaces: [main](#main)
     + password: String
     // The protocol to speak with the primary: 2 or 3.
     + protocol: uint
+    // Default socket read timeout after connecting to the primary, in milliseconds. 0 waits forever.
+    + read_timeout_ms: uint
     // The password of the sentinels themselves, if they ask for one.
     + sentinel_password: String
-    // The sentinels, as `host:port`, tried in the order they are given.
+    // TLS settings for connecting to the sentinels, or null for plaintext.
+    + sentinel_tls: ?TlsOptions
+    // The ACL user of the sentinels themselves, or "" to log in with `sentinel_password` alone.
+    + sentinel_username: String
+    // The sentinels, as `host:port` (or `[ipv6]:port`), tried in the order they are given.
     + sentinels: Array[String]
-    // How long connecting to a sentinel or to the primary may take, in milliseconds.
+    // How long connecting to a sentinel or to the primary (and handshake/ROLE checks) may take, in milliseconds.
     + timeout_ms: uint
     // TLS for the primary, or null.
     + tls: ?TlsOptions
     // The ACL user of the primary, or "" to log in with the password alone.
     + username: String
+    // Default socket write timeout after connecting to the primary, in milliseconds. 0 waits forever.
+    + write_timeout_ms: uint
 }
 ```
 
@@ -966,5 +1256,15 @@ Namespaces: [main](#main)
     + fn to_strings_or_null() Array[?String]
     // Returns the value as an unsigned integer; negative numbers become 0.
     + fn to_uint() uint
+}
+```
+
+```js
+// Walks the members and scores of a sorted set, one page at a time.
++ class ZsetScanIterator {
+    // Collects all remaining members into an `Array[ScoredMember]`.
+    + fn all() Array[ScoredMember] !Error
+    // Returns the next member and score, or null at the end.
+    + fn next() ?ScoredMember !Error
 }
 ```

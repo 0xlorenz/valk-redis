@@ -1,4 +1,5 @@
 use valk.time
+use valk.sync
 
 /// A set of connections that are opened once and handed out as they are needed.
 ///
@@ -18,7 +19,7 @@ use valk.time
 ///
 /// `get` hands out an idle connection or opens one, and `put` gives it back, so `put` belongs
 /// in a `defer` right after the `get`: a connection that is never given back keeps its place in
-/// the pool until the program ends.
+/// the pool until the program ends. `with` handles `get` and `put` automatically.
 + class Pool {
     /// The settings new connections are opened with.
     + config: Config
@@ -33,15 +34,22 @@ use valk.time
     /// Whether `get` checks an idle connection with a `PING` before handing it out, which costs
     /// a round trip and catches a connection the server closed in the meantime.
     + check_on_get: bool (false)
+    /// Maximum time an idle connection is kept before being closed, in milliseconds. 0 is no limit.
+    + max_idle_time_ms: uint (0)
+    /// Maximum total lifetime of a connection before being closed, in milliseconds. 0 is no limit.
+    + max_lifetime_ms: uint (0)
     /// Where the sentinels are, for a pool made with `from_sentinel`; null for a fixed server.
     ~ sentinel: ?SentinelConfig (null)
     idle: Array[Connection] (.{})
+    waiters: Array[sync.Waker] (.{})
     // Sends READONLY on every new connection, for reads from cluster replicas
     readonly: bool (false)
     /// How many connections the pool has: idle plus handed out.
     ~ size: uint (0)
     /// How many connections are handed out at this moment.
     ~ in_use: uint (0)
+    /// Whether `close` was called on this pool.
+    ~ closed: bool (false)
 
     /// Creates a pool. No connection is opened until the first `get`.
     + static fn new(config: Config, max_connections: uint (16), max_idle: uint (8)) Pool {
@@ -74,6 +82,9 @@ use valk.time
                 username: sentinel.username
                 db: sentinel.db
                 timeout_ms: sentinel.timeout_ms
+                read_timeout_ms: sentinel.read_timeout_ms
+                write_timeout_ms: sentinel.write_timeout_ms
+                client_name: sentinel.client_name
                 protocol: sentinel.protocol
                 tls: sentinel.tls
             }
@@ -86,15 +97,20 @@ use valk.time
     /// Takes a connection out of the pool, opening one when none is idle.
     ///
     /// Waits when the pool is at `max_connections` and every connection is handed out, and
-    /// throws `timeout` when none comes back in time. Give the connection back with `put`.
+    /// throws `timeout` when none comes back in time. Throws `closed` after `close`. Give the
+    /// connection back with `put`.
     + fn get() Connection !Error {
         let deadline: uint = 0
-        if this.wait_timeout_ms > 0 : deadline = time.mono_us() + this.wait_timeout_ms * 1000
+        if this.wait_timeout_ms > 0 : deadline = time.mono_ms() + this.wait_timeout_ms
         while true {
+            if this.closed : throw .closed("The pool is closed")
+
             // An idle connection, newest first: the one least likely to have been dropped
+            let now = time.mono_ms()
             while this.idle.length > 0 {
                 let con = this.idle.pop_last() ! break
-                if con.closed {
+                if con.closed || con.tainted || this.is_expired(con, now, true) {
+                    con.close()
                     this.drop()
                     continue
                 }
@@ -103,6 +119,8 @@ use valk.time
                     this.drop()
                     continue
                 }
+                con.checked_out = true
+                con.last_used_at_ms = now
                 this.in_use++
                 return con
             }
@@ -112,25 +130,55 @@ use valk.time
                 this.size++
                 let con = this.open() ! {
                     this.drop()
+                    this.wake_one()
                     throw E
                 }
+                if this.closed {
+                    con.close()
+                    this.drop()
+                    throw .closed("The pool is closed")
+                }
+                con.checked_out = true
                 this.in_use++
                 return con
             }
 
-            // Wait for another coroutine on this thread to give one back
-            if deadline > 0 && time.mono_us() >= deadline {
-                throw .timeout("No connection came back within %{this.wait_timeout_ms}ms")
+            // Wait for another coroutine on this thread to give a connection back
+            let remaining_ms: uint = 0
+            if deadline > 0 {
+                let cur = time.mono_ms()
+                if cur >= deadline {
+                    throw .timeout("No connection came back within %{this.wait_timeout_ms}ms")
+                }
+                remaining_ms = deadline - cur
             }
-            time.sleep_ms(1)
+            let waker = sync.Waker.new() ! {
+                time.sleep_ms(1)
+                continue
+            }
+            this.waiters.append(waker)
+            waker.wait(remaining_ms)
+            this.remove_waiter(waker)
         }
+    }
+
+    /// Borrows a connection, runs `action`, and always returns the connection to the pool.
+    + fn with[T](action: fn(Connection)(T !Error)) T !Error {
+        let con = this.get() !>
+        defer this.put(con)
+        return action(con) !>
     }
 
     /// Gives a connection back.
     ///
-    /// A connection that is closed, still subscribed, or beyond `max_idle` is closed instead of
-    /// kept, so that what comes out of `get` is always a connection ready for a command.
+    /// A connection that is closed, tainted, in a transaction, has unsent bytes or unread
+    /// pushes, changed its database, is still subscribed, exceeded `max_lifetime_ms`, or is
+    /// beyond `max_idle` is closed instead of kept, so that what comes out of `get` is always
+    /// a clean connection ready for a command. Calling `put` twice for the same checkout is a
+    /// safe no-op.
     + fn put(con: Connection) {
+        if !con.checked_out : return
+        con.checked_out = false
         if this.in_use > 0 : this.in_use--
         // Behind sentinels a dropped connection or a `READONLY` means a failover: the server
         // was demoted and closes its clients, and the idle connections lead there too
@@ -138,18 +186,30 @@ use valk.time
             con.close()
             this.drop()
             this.close_idle()
+            this.wake_one()
             return
         }
-        if con.closed {
-            this.drop()
-            return
-        }
-        if con.subscriptions > 0 || this.idle.length >= this.max_idle {
+        let now = time.mono_ms()
+        let dirty = this.closed
+            || con.closed
+            || con.tainted
+            || con.saw_readonly
+            || con.in_transaction
+            || con.watching
+            || con.out.length > 0
+            || con.pushes.length > 0
+            || con.subscriptions > 0
+            || con.db != this.config.db
+            || this.is_expired(con, now, false)
+        if dirty || this.idle.length >= this.max_idle {
             con.close()
             this.drop()
+            this.wake_one()
             return
         }
+        con.last_used_at_ms = now
         this.idle.append(con)
+        this.wake_one()
     }
 
     /// Closes every idle connection. Connections that are handed out are left alone and close
@@ -160,6 +220,50 @@ use valk.time
             this.drop()
         }
         this.idle.clear()
+        this.wake_one()
+    }
+
+    /// Closes the pool: closes all idle connections, rejects future `get` calls with `closed`,
+    /// wakes any waiting callers, and closes checked-out connections when they are returned.
+    + fn close() {
+        if this.closed : return
+        this.closed = true
+        this.close_idle()
+        this.wake_all()
+    }
+
+    fn is_expired(con: Connection, now: uint, check_idle: bool) bool {
+        if this.max_lifetime_ms > 0 && now >= con.created_at_ms && now - con.created_at_ms >= this.max_lifetime_ms {
+            return true
+        }
+        if check_idle && this.max_idle_time_ms > 0 && now >= con.last_used_at_ms && now - con.last_used_at_ms >= this.max_idle_time_ms {
+            return true
+        }
+        return false
+    }
+
+    fn wake_one() {
+        let waker = this.waiters.pop_first() ! return
+        waker.wake()
+    }
+
+    fn wake_all() {
+        each this.waiters as waker {
+            waker.wake()
+        }
+        this.waiters.clear()
+    }
+
+    fn remove_waiter(target: sync.Waker) {
+        let i: uint = 0
+        while i < this.waiters.length {
+            let item = this.waiters.get(i) ! break
+            if item == target {
+                this.waiters.remove(i)
+                return
+            }
+            i++
+        }
     }
 
     fn open() Connection !Error {

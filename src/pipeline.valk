@@ -6,8 +6,7 @@
 ///
 /// ```valk
 /// let pipe = con.pipeline()
-/// pipe.add(.{ "SET", "a", 1 })
-/// pipe.add(.{ "INCR", "a" })
+/// pipe.set("a", "1").incr("a").get("a")
 /// let replies = pipe.exec() ! panic("%{E.message}")
 /// println(replies.get(1) !! .to_int()) // 2
 /// ```
@@ -16,12 +15,263 @@
     /// How many commands are waiting to be sent.
     ~ count: uint (0)
 
-    /// Adds a command. Nothing is sent until `exec`.
+    /// Adds a command. Nothing is sent until `exec` or `exec_discard`.
     + fn add(args: Array[String]) SELF {
         this.con.write_command(args)
         this.count++
         return this
     }
+
+    /// Adds a command given as byte slices, avoiding `Array[String]` allocations.
+    + fn add_bytes(args: local &[local &[u8]]) SELF {
+        this.con.write_command_bytes(args)
+        this.count++
+        return this
+    }
+
+    //
+    // Typed zero-alloc command helpers
+    //
+
+    /// Queues `GET key`.
+    + fn get(key: String) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("GET")
+        this.con.write_bulk_str(key)
+        this.count++
+        return this
+    }
+
+    /// Queues `SET key value` with optional expiry and condition flags.
+    + fn set(key: String, value: String, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) SELF {
+        this.con.write_set_bytes_cmd(key, value, expire_seconds, expire_ms, if_not_exists, if_exists, keep_ttl)
+        this.count++
+        return this
+    }
+
+    /// Queues `SET key value` from byte slices directly.
+    + fn set_bytes(key: local &[u8], value: local &[u8], expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) SELF {
+        this.con.write_set_bytes_cmd(key, value, expire_seconds, expire_ms, if_not_exists, if_exists, keep_ttl)
+        this.count++
+        return this
+    }
+
+    /// Queues `DEL key`.
+    + fn del(key: String) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("DEL")
+        this.con.write_bulk_str(key)
+        this.count++
+        return this
+    }
+
+    /// Queues `UNLINK key`.
+    + fn unlink(key: String) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("UNLINK")
+        this.con.write_bulk_str(key)
+        this.count++
+        return this
+    }
+
+    /// Queues `EXPIRE key seconds`.
+    + fn expire(key: String, seconds: uint) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("EXPIRE")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_uint(seconds)
+        this.count++
+        return this
+    }
+
+    /// Queues `PEXPIRE key milliseconds`.
+    + fn pexpire(key: String, milliseconds: uint) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("PEXPIRE")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_uint(milliseconds)
+        this.count++
+        return this
+    }
+
+    /// Queues `INCR key`.
+    + fn incr(key: String) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("INCR")
+        this.con.write_bulk_str(key)
+        this.count++
+        return this
+    }
+
+    /// Queues `INCRBY key amount`.
+    + fn incr_by(key: String, amount: int) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("INCRBY")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_int(amount)
+        this.count++
+        return this
+    }
+
+    /// Queues `DECR key`.
+    + fn decr(key: String) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("DECR")
+        this.con.write_bulk_str(key)
+        this.count++
+        return this
+    }
+
+    /// Queues `DECRBY key amount`.
+    + fn decr_by(key: String, amount: int) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("DECRBY")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_int(amount)
+        this.count++
+        return this
+    }
+
+    /// Queues `HGET key field`.
+    + fn hget(key: String, field: String) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("HGET")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_str(field)
+        this.count++
+        return this
+    }
+
+    /// Queues `HSET key field value`.
+    + fn hset(key: String, field: String, value: String) SELF {
+        this.con.write_array_header(4)
+        this.con.write_bulk_str("HSET")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_str(field)
+        this.con.write_bulk_str(value)
+        this.count++
+        return this
+    }
+
+    /// Queues `HDEL key field`.
+    + fn hdel(key: String, field: String) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("HDEL")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_str(field)
+        this.count++
+        return this
+    }
+
+    /// Queues `HGETALL key`.
+    + fn hgetall(key: String) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("HGETALL")
+        this.con.write_bulk_str(key)
+        this.count++
+        return this
+    }
+
+    /// Queues `LPUSH key value`.
+    + fn lpush(key: String, value: String) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("LPUSH")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_str(value)
+        this.count++
+        return this
+    }
+
+    /// Queues `RPUSH key value`.
+    + fn rpush(key: String, value: String) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("RPUSH")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_str(value)
+        this.count++
+        return this
+    }
+
+    /// Queues `LPOP key`.
+    + fn lpop(key: String) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("LPOP")
+        this.con.write_bulk_str(key)
+        this.count++
+        return this
+    }
+
+    /// Queues `RPOP key`.
+    + fn rpop(key: String) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("RPOP")
+        this.con.write_bulk_str(key)
+        this.count++
+        return this
+    }
+
+    /// Queues `SADD key member`.
+    + fn sadd(key: String, member: String) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("SADD")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_str(member)
+        this.count++
+        return this
+    }
+
+    /// Queues `SREM key member`.
+    + fn srem(key: String, member: String) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("SREM")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_str(member)
+        this.count++
+        return this
+    }
+
+    /// Queues `ZADD key score member`.
+    + fn zadd(key: String, score: float, member: String) SELF {
+        this.con.write_array_header(4)
+        this.con.write_bulk_str("ZADD")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_float(score)
+        this.con.write_bulk_str(member)
+        this.count++
+        return this
+    }
+
+    /// Queues `ZREM key member`.
+    + fn zrem(key: String, member: String) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("ZREM")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_str(member)
+        this.count++
+        return this
+    }
+
+    /// Queues `PUBLISH channel message`.
+    + fn publish(channel: String, message: String) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("PUBLISH")
+        this.con.write_bulk_str(channel)
+        this.con.write_bulk_str(message)
+        this.count++
+        return this
+    }
+
+    /// Queues `PING`.
+    + fn ping() SELF {
+        this.con.write_array_header(1)
+        this.con.write_bulk_str("PING")
+        this.count++
+        return this
+    }
+
+    //
+    // Execution
+    //
 
     /// Sends every command added so far and returns their replies in order.
     ///
@@ -36,10 +286,73 @@
         let out = Array[Value].new(count)
         let i: uint = 0
         while i++ < count {
-            let reply = this.con.receive() !>
+            let reply = this.con.receive() ! {
+                this.con.tainted = true
+                throw E
+            }
             out.append(reply)
         }
         return out
+    }
+
+    /// Sends every command added so far and drains all replies without allocating `Array[Value]`
+    /// or `Value` objects.
+    ///
+    /// Ideal for write-heavy batches where individual replies are not needed. Server error
+    /// replies are discarded along with normal replies; transport, timeout, and protocol errors
+    /// are thrown.
+    + fn exec_discard() !Error {
+        let count = this.count
+        this.count = 0
+        if count == 0 : return
+        if this.con.closed : throw .closed("The connection is closed")
+        this.con.flush() !>
+        let i: uint = 0
+        while i++ < count {
+            this.discard_one_reply() ! {
+                this.con.tainted = true
+                throw E
+            }
+        }
+        this.con.maybe_shrink_in()
+    }
+
+    // Discards one non-push reply, preserving any out-of-band pushes that arrive in between
+    fn discard_one_reply() !Error {
+        let con = this.con
+        let max_depth = con.max_depth_limit()
+        let attr_frames: uint = 0
+        while true {
+            let line = con.read_line() !>
+            if line.length == 0 : con.fail_protocol("The server sent an empty line")
+            let type = line[0]
+            let rest = line.range(1, line.length - 1)
+            if type == '|' {
+                if attr_frames++ >= max_depth {
+                    con.fail_protocol("Too many consecutive RESP3 attribute frames")
+                }
+                con.skip_attributes(rest, 1) !>
+                continue
+            }
+            if type == '>' {
+                let push_val = con.read_aggregate_body(TYPE.push, '>', rest, 0) !>
+                con.enqueue_push(push_val)
+                attr_frames = 0
+                continue
+            }
+            if type == '*' && con.protocol == 2 && con.subscriptions > 0 {
+                let val = con.read_aggregate_body(TYPE.array, '*', rest, 0) !>
+                if is_pubsub_message(val) {
+                    con.enqueue_push(val)
+                    attr_frames = 0
+                    continue
+                }
+                return
+            }
+            // Discard this reply in-place without allocating Value objects
+            con.discard_value_from_header(type, rest, 0) !>
+            return
+        }
     }
 
     /// Throws away the commands that were added but not sent.
@@ -53,5 +366,113 @@ extend Connection {
     /// Starts a pipeline on this connection.
     + fn pipeline() Pipeline {
         return Pipeline { con: this }
+    }
+
+    // Helper used by Pipeline.exec_discard to finish discarding a reply whose header was already read
+    fn discard_value_from_header(type: u8, rest: String, depth: uint) !Error {
+        if type == '+' : return
+        if type == ':' {
+            this.parse_int(rest) !>
+            return
+        }
+        if type == '-' {
+            if first_word(rest) == "READONLY" : this.saw_readonly = true
+            return
+        }
+        if type == '_' {
+            if rest.length != 0 : this.fail_protocol("Invalid RESP3 null payload '" + rest + "'")
+            return
+        }
+        if type == '#' {
+            if rest != "t" && rest != "f" : this.fail_protocol("Invalid RESP3 boolean '" + rest + "'")
+            return
+        }
+        if type == '(' {
+            if !is_valid_big_number(rest) : this.fail_protocol("Invalid RESP3 big number '" + rest + "'")
+            return
+        }
+        if type == ',' {
+            rest.to_float() ! this.fail_protocol("Invalid RESP3 double '" + rest + "'")
+            return
+        }
+        if type == '$' && rest == "?" {
+            let max_bulk = this.config.max_bulk_size
+            let total: uint = 0
+            while true {
+                let cline = this.read_line() !>
+                if cline.length < 2 || cline[0] != ';' {
+                    this.fail_protocol("Invalid RESP3 streamed string chunk header '" + cline + "'")
+                }
+                let chunk_len = this.parse_int(cline.range(1, cline.length - 1)) !>
+                if chunk_len < 0 : this.fail_protocol("Negative RESP3 streamed string chunk length")
+                let len = chunk_len.to(uint)
+                if len == 0 : break
+                total = total.checked_add(len) ! this.fail_protocol("Streamed bulk string length overflow")
+                if max_bulk > 0 && total > max_bulk {
+                    this.fail_protocol("Bulk string length %{total} exceeds limit %{max_bulk}")
+                }
+                this.skip_bytes(len) !>
+            }
+            return
+        }
+        if type == '$' || type == '=' || type == '!' {
+            let length = this.parse_int(rest) !>
+            if length < 0 {
+                if type == '$' && length == -1 : return
+                this.fail_protocol("Invalid negative bulk length %{length}")
+            }
+            let ulen = length.to(uint)
+            let max_bulk = this.config.max_bulk_size
+            if max_bulk > 0 && ulen > max_bulk {
+                this.fail_protocol("Bulk string length %{ulen} exceeds limit %{max_bulk}")
+            }
+            if type == '!' {
+                let data = this.read_bytes(ulen) !>
+                if first_word(data) == "READONLY" : this.saw_readonly = true
+                return
+            }
+            this.skip_bytes(ulen) !>
+            return
+        }
+        if type == '*' || type == '~' || type == '>' || type == '%' {
+            let max_items = this.config.max_items
+            if rest == "?" && (type == '*' || type == '~' || type == '%') {
+                let seen: uint = 0
+                while true {
+                    if this.consume_stream_end() !> : break
+                    seen++
+                    if max_items > 0 && seen > max_items {
+                        this.fail_protocol("Aggregate item count exceeds limit %{max_items}")
+                    }
+                    this.discard_value(depth + 1) !>
+                    if type == '%' {
+                        seen++
+                        if max_items > 0 && seen > max_items {
+                            this.fail_protocol("Aggregate item count exceeds limit %{max_items}")
+                        }
+                        this.discard_value(depth + 1) !>
+                    }
+                }
+                return
+            }
+            let count = this.parse_int(rest) !>
+            if count < 0 {
+                if type == '*' && count == -1 : return
+                this.fail_protocol("Invalid negative aggregate length %{count}")
+            }
+            let items_count = count.to(uint)
+            if type == '%' {
+                items_count = items_count.checked_add(items_count) ! this.fail_protocol("RESP map item count overflow")
+            }
+            if max_items > 0 && items_count > max_items {
+                this.fail_protocol("Aggregate item count %{items_count} exceeds limit %{max_items}")
+            }
+            let i: uint = 0
+            while i++ < items_count {
+                this.discard_value(depth + 1) !>
+            }
+            return
+        }
+        this.fail_protocol("The server sent a reply of unknown type '" + type.to_ascii_string() + "'")
     }
 }

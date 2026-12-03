@@ -63,17 +63,26 @@ let con = redis.connect_with(redis.Config {
     host: "cache.example.com"
     port: 6380
     password: "secret"
+    client_name: "api-worker"       // sent via CLIENT SETNAME on connect
+    read_timeout_ms: 5000           // default I/O timeouts (0 = wait forever)
+    write_timeout_ms: 5000
     tls: .{}                        // verifies against the system certificate authorities
 }) ! panic("%{E.message}")
 ```
 
 A password alone is a server with `requirepass`; a username and password together are an ACL
-user. `protocol` 3 asks for RESP3, which gives maps, sets, doubles and out-of-band pushes
-their own types, and lets a subscribed connection keep running ordinary commands. Every method
-of this package works the same on both protocols.
+user. `protocol` 3 asks for RESP3, which gives maps, sets, doubles, streamed replies, and
+out-of-band pushes their own types, and lets a subscribed connection keep running ordinary
+commands. Every method of this package works the same on both protocols.
 
-Once the connection is up it waits forever for a reply, so that blocking commands such as
-`blpop` work. `con.set_timeouts(read_ms, write_ms)` changes that.
+URLs accept unified query parameters across `redis://`, `rediss://`, and `unix://`: `db`,
+`username`, `password`, `protocol` (`2` or `3`), `client_name`, `read_timeout_ms`, and
+`write_timeout_ms`.
+
+Once the connection is up, `read_timeout_ms` and `write_timeout_ms` default to 0 (wait forever)
+so that blocking commands such as `blpop` work; set them on `Config` or call
+`con.set_timeouts(read_ms, write_ms)`. `Config` also exposes configurable RESP parser DoS limits
+(`max_depth`, `max_bulk_size`, `max_line_length`, `max_items`, and `max_pushes`).
 
 A connection carries one command at a time, so it belongs to one coroutine or one thread. Give
 every worker its own, or take them from a `Pool`.
@@ -206,13 +215,49 @@ fn handler(req: http.Request) http.Response {
 ```
 
 `get` waits when the pool is at `max_connections` and every connection is handed out, and
-throws `timeout` after `wait_timeout_ms`. Waiting yields to the other coroutines on the thread.
-`max_idle` caps how many connections are kept when they are given back; `check_on_get` pings an
-idle connection first, which costs a round trip and catches one the server dropped.
+throws `timeout` after `wait_timeout_ms`. Waiting yields to the other coroutines on the thread
+and wakes immediately when a connection returns. `max_idle` caps how many connections are kept
+when they are given back; `max_idle_time_ms` and `max_lifetime_ms` evict stale or aging
+connections; `check_on_get` pings an idle connection first, which costs a round trip and catches
+one the server dropped. `pool.with(...)` borrows a connection, runs a callback, and always
+returns it; `pool.close()` shuts the pool down and wakes any waiting callers.
+
+Dirty connections — closed, `tainted` (after a timeout or protocol error), inside an open
+`MULTI`/`WATCH`, holding unsent pipeline bytes or unread pushes, still subscribed, or switched
+to another `db` — are automatically closed on `put` instead of returned to the idle list.
 
 Keep a blocking command such as `blpop`, and a subscribed connection, out of a pool: both hold
-their connection for as long as they run. A connection that is still subscribed is closed
-rather than kept when it is given back.
+their connection for as long as they run.
+
+## High-performance & streaming APIs
+
+Alongside the ergonomic `String` / `Value` methods, `Connection` (and `Cluster` where applicable)
+provides zero-copy, buffer-reusing, and streaming APIs that avoid intermediate `Array[String]`,
+`String`, and `Value` heap allocations:
+
+```rust
+// Zero-copy byte-slice arguments (no Array[String] or String copies)
+con.set_bytes("blob:1", payload_bytes, 60) ! panic("%{E.message}")
+let raw = con.get_bytes("blob:1") ! panic("%{E.message}")              // ?ByteBuffer
+con.run_bytes(.{ "SET", "k", "v" }) ! panic("%{E.message}")
+
+// Reusable buffer and fixed stack-buffer reads
+let buf = ByteBuffer.new(4096)
+if con.get_into("blob:1", buf) ! panic("%{E.message}") { /* use buf */ }
+let stack_buf = [u8]{ 0 x 256 }
+let len = con.get_in("small:key", stack_buf) ! panic("%{E.message}")   // ?uint
+
+// O(64KB) constant-memory streaming for multi-MB blobs via io.Reader / io.Writer
+con.set_stream("video:1", file_reader, total_bytes, 3600) ! panic("%{E.message}")
+let written = con.get_stream("video:1", file_writer) ! panic("%{E.message}")
+
+// Zero-alloc cluster slot calculation on byte slices
+let slot = redis.key_slot_bytes(key_bytes)
+```
+
+Hot-path typed commands on `Connection` (`get`, `set`, `mget`, `hgetall`, `lrange`, `smembers`,
+`zrange`, integer counters, etc.) also decode RESP directly without allocating intermediate
+`Value` trees.
 
 ## Replies
 
@@ -235,17 +280,21 @@ answer, such as `WRONGTYPE` or `NOSCRIPT`.
 
 ## Pipelines
 
-A pipeline pays for one round trip instead of one per command:
+A pipeline pays for one round trip instead of one per command. Typed helpers encode directly into
+the output buffer with zero argument allocations, and `exec_discard()` drains replies without
+allocating `Array[Value]`:
 
 ```rust
 let pipe = con.pipeline()
-pipe.add(.{ "SET", "a", 1 })
-pipe.add(.{ "INCR", "a" })
+pipe.set("a", "1").incr("a").get("a")
 let replies = pipe.exec() ! panic("%{E.message}")
+
+// Write-only batch discarding replies without allocating Value objects
+con.pipeline().set("k1", "v1").set("k2", "v2").exec_discard() ! panic("%{E.message}")
 ```
 
-A command that failed is an `error` value in the result rather than a thrown error, so one
-failure does not hide the other replies.
+A command that failed is an `error` value in the result of `exec()` rather than a thrown error,
+so one failure does not hide the other replies.
 
 ## Transactions
 
@@ -289,8 +338,10 @@ while true {
 ```
 
 `psubscribe` subscribes to patterns such as `jobs.*`, and the message then also carries the
-pattern that matched. On RESP2 a subscribed connection only accepts subscribe, unsubscribe and
-ping commands, so publish from a second connection; RESP3 has no such restriction.
+pattern that matched. `ssubscribe`, `sunsubscribe`, and `spublish` support Redis 7.0+ sharded
+pub/sub (`smessage`). On RESP2 a subscribed connection only accepts subscribe, unsubscribe and
+ping commands (including `con.ping()`), so publish from a second connection; RESP3 has no such
+restriction.
 
 ## Streams
 
@@ -324,10 +375,12 @@ each results as result {
 }
 
 let pending = con.xpending("jobs", "workers") ! panic("%{E.message}")   // who still owes what
+let stuck = con.xpending_range("jobs", "workers", "-", "+", 10) ! panic("%{E.message}")
 con.xclaim("jobs", "workers", "worker-2", 60000, .{ stuck_id }) ! panic("%{E.message}")
+let claimed = con.xautoclaim("jobs", "workers", "worker-2", 60000) ! panic("%{E.message}") // Redis 6.2+
 ```
 
-`xadd(key, fields, "*", maxlen)` trims as it goes, which is how a stream is kept from growing
+`xadd(key, fields, "*", maxlen)` and `xtrim` / `xtrim_minid` trim streams so they do not grow
 without end.
 
 ## Walking the keyspace
@@ -344,8 +397,19 @@ while true {
 }
 ```
 
-`sscan_iter` walks a set the same way; `hscan` and `zscan` read one page of a hash or sorted
-set.
+`sscan_iter`, `hscan_iter`, and `zscan_iter` walk sets, hashes, and sorted sets a page at a time;
+`sscan`, `hscan`, and `zscan` read a single page.
+
+## Version notes
+
+Core commands work on every Redis and Valkey version. A few newer commands require a recent
+server:
+
+- **Redis 6.2+**: `getdel`, `getex`, `lmove`, `blmove`, `lpop_many`, `rpop_many`, `smismember`,
+  `zmscore`, `zrange(..., reverse: true)` / `zrange_with_scores(..., reverse: true)`,
+  `xautoclaim`, `xtrim_minid`, and `xpending_range` with `min_idle_ms`.
+- **Redis 7.0+**: `expire`/`pexpire`/`expire_at`/`pexpire_at` `nx`/`xx`/`gt`/`lt` condition
+  flags, and sharded pub/sub (`spublish`, `ssubscribe`, `sunsubscribe`).
 
 ## Errors
 
@@ -358,9 +422,10 @@ Every method throws `redis.Error`:
 | `auth` | the credentials were rejected, or none were given where they are needed |
 | `server` | the server answered with an error; `error_code` holds its first word |
 | `cluster` | the keys of a command are in different slots, a redirect or retry was given up on, or a `Connection` met a cluster answer |
-| `protocol` | the server sent bytes this package did not expect |
-| `timeout` | a read ran past the connection timeout |
-| `closed` | the connection is closed |
+| `protocol` | the server sent bytes this package did not expect, or a parser limit was exceeded |
+| `timeout` | a read or write ran past the timeout, or the pool wait timed out |
+| `type` | the reply had another shape than the called method expects, or exceeded a fixed `get_in` buffer |
+| `closed` | the connection or pool is closed |
 
 ## Development
 
@@ -381,6 +446,5 @@ Override the compiler with `make vc=/path/to/valk test`.
 - A `Connection` talks to one server and does not follow cluster redirects; it throws `cluster`
   with the word the server used in `error_code`. Use `connect_cluster` for a cluster.
 - On a cluster: `MULTI`, `WATCH` and subscriptions only through `connection_for`, so a
-  transaction cannot span slots; sharded pub/sub (`SSUBSCRIBE`) has no methods of its own;
-  `SELECT` does not exist there; and a command with keys in other places than this package
-  knows (most module commands) is routed by its first argument.
+  transaction cannot span slots; `SELECT` does not exist there; and a command with keys in other
+  places than this package knows (most module commands) is routed by its first argument.

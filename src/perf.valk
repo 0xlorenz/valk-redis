@@ -1,0 +1,1263 @@
+use valk.io
+
+// Chunk size for streaming reads/writes
+value STREAM_CHUNK (65536)
+
+extend Connection {
+
+    //
+    // Zero-copy & byte-slice public APIs
+    //
+
+    /// Runs a command given as byte slices, avoiding `Array[String]` and `String` allocations
+    /// for arguments. An error reply throws `server`.
+    + fn run_bytes(args: local &[local &[u8]]) Value !Error {
+        let reply = this.run_bytes_raw(args) !>
+        if reply.type == TYPE.error : throw_reply_error(reply)
+        return reply
+    }
+
+    /// The same as `run_bytes`, but an error reply is returned as a `Value` of type `error`
+    /// instead of thrown.
+    + fn run_bytes_raw(args: local &[local &[u8]]) Value !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_command_bytes(args)
+        this.flush() !>
+        return this.receive() !>
+    }
+
+    /// Zero-copy `SET` taking byte slices directly, avoiding argument allocations and
+    /// intermediate `Value` parsing.
+    + fn set_bytes(key: local &[u8], value: local &[u8], expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_set_bytes_cmd(key, value, expire_seconds, expire_ms, if_not_exists, if_exists, keep_ttl)
+        this.flush() !>
+        return this.receive_ok_or_null() !>
+    }
+
+    /// Zero-copy `GET` taking a byte slice key and returning the reply bytes in a `ByteBuffer`
+    /// without allocating an intermediate `Value`. Returns null when the key does not exist.
+    + fn get_bytes(key: local &[u8]) ?ByteBuffer !Error {
+        let buf = ByteBuffer.new()
+        let found = this.get_into(key, buf) !>
+        if !found : return null
+        return buf
+    }
+
+    /// Buffer-reusing `GET`: appends the value of `key` directly into `out` without allocating
+    /// an intermediate `Value` or `String`.
+    ///
+    /// Returns true when the key existed and false when it was missing (leaving `out` untouched).
+    + fn get_into(key: local &[u8], out: ByteBuffer) bool !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(2)
+        this.write_bulk_str("GET")
+        this.write_bulk_bytes(key)
+        this.flush() !>
+        return this.receive_into(out) !>
+    }
+
+    /// Fixed-buffer `GET`: reads the value of `key` directly into `out` with zero heap
+    /// allocations.
+    ///
+    /// Returns null when the key does not exist, or the number of bytes written to `out`.
+    /// Throws `type` if the reply is larger than `out.length` or is not a string; the remaining
+    /// reply bytes are drained so the connection stays synchronized.
+    + fn get_in(key: local &[u8], out: local mut &[u8]) ?uint !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(2)
+        this.write_bulk_str("GET")
+        this.write_bulk_bytes(key)
+        this.flush() !>
+        return this.receive_in(out) !>
+    }
+
+    /// Streams the value of `key` directly from the socket into `out` in O(64KB) constant memory,
+    /// without buffering the entire payload in RAM.
+    ///
+    /// Returns null when the key does not exist, or the total number of bytes written to `out`.
+    + fn get_stream(key: local &[u8], out: io.Writer) ?uint !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(2)
+        this.write_bulk_str("GET")
+        this.write_bulk_bytes(key)
+        this.flush() !>
+        return this.receive_stream(out) !>
+    }
+
+    /// Streams exactly `length` bytes from `reader` directly to the server as the value of `key`
+    /// in O(64KB) constant memory.
+    ///
+    /// If `reader` ends early or fails after bytes have been sent, the connection is marked
+    /// tainted and closed so no partial RESP frame can corrupt subsequent commands.
+    + fn set_stream(key: local &[u8], reader: io.Reader, length: uint, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error {
+        if this.closed : throw .closed("The connection is closed")
+        let count: uint = 3
+        if expire_seconds > 0 || expire_ms > 0 : count += 2
+        else if keep_ttl : count += 1
+        if if_not_exists || if_exists : count += 1
+
+        // Write command header and bulk string length prefix
+        this.write_array_header(count)
+        this.write_bulk_str("SET")
+        this.write_bulk_bytes(key)
+        this.out.write_byte('$')
+        this.out.write_uint_ascii(length)
+        this.out.write("\r\n")
+        this.flush() !>
+
+        // Stream payload in O(64KB) chunks
+        let buf = [u8]{ 0 x STREAM_CHUNK }
+        let remaining = length
+        while remaining > 0 {
+            let want = remaining < STREAM_CHUNK ? remaining : STREAM_CHUNK
+            let got = reader.read(buf.view(0, want)) ! {
+                this.tainted = true
+                this.close()
+                throw .connect("Failed to read streamed value from reader")
+            }
+            if got == 0 || got > want {
+                this.tainted = true
+                this.close()
+                throw .connect("Stream reader ended before %{length} bytes were sent")
+            }
+            this.con.write(buf.view(0, got)) ! {
+                this.tainted = true
+                this.close()
+                if E is .timeout : throw .timeout("Writing streamed value timed out")
+                if E is .closed : throw .closed("The connection is closed")
+                throw .connect("Failed to send streamed bytes to the server")
+            }
+            remaining -= got
+        }
+
+        // Write trailing CRLF of the value bulk string plus any SET options
+        this.out.write("\r\n")
+        if expire_seconds > 0 {
+            this.write_bulk_str("EX")
+            this.write_bulk_uint(expire_seconds)
+        } else if expire_ms > 0 {
+            this.write_bulk_str("PX")
+            this.write_bulk_uint(expire_ms)
+        } else if keep_ttl {
+            this.write_bulk_str("KEEPTTL")
+        }
+        if if_not_exists : this.write_bulk_str("NX")
+        else if if_exists : this.write_bulk_str("XX")
+
+        this.flush() !>
+        return this.receive_ok_or_null() !>
+    }
+
+    //
+    // Internal zero-alloc command writers
+    //
+
+    fn write_set_bytes_cmd(key: local &[u8], value: local &[u8], expire_seconds: uint, expire_ms: uint, if_not_exists: bool, if_exists: bool, keep_ttl: bool) {
+        let count: uint = 3
+        if expire_seconds > 0 || expire_ms > 0 : count += 2
+        else if keep_ttl : count += 1
+        if if_not_exists || if_exists : count += 1
+
+        this.write_array_header(count)
+        this.write_bulk_str("SET")
+        this.write_bulk_bytes(key)
+        this.write_bulk_bytes(value)
+        if expire_seconds > 0 {
+            this.write_bulk_str("EX")
+            this.write_bulk_uint(expire_seconds)
+        } else if expire_ms > 0 {
+            this.write_bulk_str("PX")
+            this.write_bulk_uint(expire_ms)
+        } else if keep_ttl {
+            this.write_bulk_str("KEEPTTL")
+        }
+        if if_not_exists : this.write_bulk_str("NX")
+        else if if_exists : this.write_bulk_str("XX")
+    }
+
+    //
+    // Direct RESP decoders (skipping intermediate Value trees)
+    //
+
+    // Reads the next non-push, non-attribute RESP header line, returning (type_byte, rest).
+    // Handles RESP3 attributes (`|`), RESP3 pushes (`>`), RESP2 subscribed pushes, and errors (`-`/`!`).
+    fn next_reply_header() (u8, String) !Error {
+        let max_depth = this.max_depth_limit()
+        let attr_frames: uint = 0
+        while true {
+            let line = this.read_line() !>
+            if line.length == 0 : this.fail_protocol("The server sent an empty line")
+            let type = line[0]
+            let rest = line.range(1, line.length - 1)
+            if this.debug : println("RECV " + line)
+
+            if type == '|' {
+                if attr_frames++ >= max_depth {
+                    this.fail_protocol("Too many consecutive RESP3 attribute frames")
+                }
+                this.skip_attributes(rest, 1) !>
+                continue
+            }
+            if type == '>' {
+                let push_val = this.read_aggregate_body(TYPE.push, '>', rest, 0) !>
+                this.enqueue_push(push_val)
+                attr_frames = 0
+                continue
+            }
+            if type == '-' {
+                let code = first_word(rest)
+                if code == "READONLY" : this.saw_readonly = true
+                this.maybe_shrink_in()
+                throw_reply_error(Value { type: TYPE.error, string_value: rest, code: code })
+            }
+            if type == '!' {
+                let length = this.parse_int(rest) !>
+                if length < 0 : this.fail_protocol("Invalid negative bulk error length %{length}")
+                let data = this.read_bytes(length.to(uint)) !>
+                let code = first_word(data)
+                if code == "READONLY" : this.saw_readonly = true
+                this.maybe_shrink_in()
+                throw_reply_error(Value { type: TYPE.error, string_value: data, code: code })
+            }
+            // RESP2 subscribed mode: interleaved pub/sub message arrays must be queued
+            if type == '*' && this.protocol == 2 && this.subscriptions > 0 {
+                let val = this.read_aggregate_body(TYPE.array, '*', rest, 0) !>
+                if is_pubsub_message(val) {
+                    this.enqueue_push(val)
+                    attr_frames = 0
+                    continue
+                }
+                // Non-pubsub array while subscribed on RESP2: unlikely for typed commands,
+                // handle cleanly via protocol-level fallback if needed
+                this.fail_protocol("Unexpected RESP2 array reply while subscribed")
+            }
+            return (type, rest)
+        }
+    }
+
+    // Helper to finish reading an aggregate body whose header line was already read
+    fn read_aggregate_body(value_type: TYPE, type: u8, rest: String, depth: uint) Value !Error {
+        let max_items = this.config.max_items
+        if rest == "?" && (type == '*' || type == '~' || type == '%') {
+            let items = Array[Value]{}
+            while true {
+                if this.consume_stream_end() !> : break
+                if max_items > 0 && items.length >= max_items {
+                    this.fail_protocol("Aggregate item count exceeds limit %{max_items}")
+                }
+                items.append(this.read_value(depth + 1) !>)
+                if type == '%' {
+                    if max_items > 0 && items.length >= max_items {
+                        this.fail_protocol("Aggregate item count exceeds limit %{max_items}")
+                    }
+                    items.append(this.read_value(depth + 1) !>)
+                }
+            }
+            return Value { type: value_type, items: items }
+        }
+        let count = this.parse_int(rest) !>
+        if count < 0 {
+            if type == '*' && count == -1 : return Value.null()
+            this.fail_protocol("Invalid negative aggregate length %{count}")
+        }
+        let items_count = count.to(uint)
+        if type == '%' {
+            items_count = items_count.checked_add(items_count) ! this.fail_protocol("RESP map item count overflow")
+        }
+        if max_items > 0 && items_count > max_items {
+            this.fail_protocol("Aggregate item count %{items_count} exceeds limit %{max_items}")
+        }
+        let init_cap = items_count > MAX_PREALLOC_ITEMS ? MAX_PREALLOC_ITEMS : items_count
+        let items = Array[Value].new(init_cap)
+        let i: uint = 0
+        while i++ < items_count {
+            items.append(this.read_value(depth + 1) !>)
+        }
+        return Value { type: value_type, items: items }
+    }
+
+    // Direct decoder for SET / OK-or-null replies
+    fn receive_ok_or_null() bool !Error {
+        let type, rest = this.next_reply_header() !>
+        if type == '_' {
+            if rest.length != 0 : this.fail_protocol("Invalid RESP3 null payload '" + rest + "'")
+            this.maybe_shrink_in()
+            return false
+        }
+        if type == '+' {
+            this.maybe_shrink_in()
+            return true
+        }
+        if type == '$' {
+            if rest == "?" {
+                let _ = this.read_streamed_bulk() !>
+                this.maybe_shrink_in()
+                return true
+            }
+            let length = this.parse_int(rest) !>
+            if length < 0 {
+                if length == -1 {
+                    this.maybe_shrink_in()
+                    return false
+                }
+                this.fail_protocol("Invalid negative bulk length %{length}")
+            }
+            let ulen = length.to(uint)
+            let max_bulk = this.config.max_bulk_size
+            if max_bulk > 0 && ulen > max_bulk {
+                this.fail_protocol("Bulk string length %{ulen} exceeds limit %{max_bulk}")
+            }
+            this.skip_bytes(ulen) !>
+            this.maybe_shrink_in()
+            return true
+        }
+        // Discard any unexpected type cleanly to stay synchronized
+        let val = this.finish_value_from_header(type, rest, 0) !>
+        this.maybe_shrink_in()
+        return !val.is_null()
+    }
+
+    // Direct decoder for single-string-or-null replies (GET, HGET, LPOP, etc.)
+    fn receive_string_or_null() ?String !Error {
+        let type, rest = this.next_reply_header() !>
+        let res = this.decode_string_from_header(type, rest, 0) !>
+        this.maybe_shrink_in()
+        return res
+    }
+
+    // Decodes a scalar/string value whose header has already been read
+    fn decode_string_from_header(type: u8, rest: String, depth: uint) ?String !Error {
+        if type == '_' {
+            if rest.length != 0 : this.fail_protocol("Invalid RESP3 null payload '" + rest + "'")
+            return null
+        }
+        if type == '+' : return rest
+        if type == '$' {
+            if rest == "?" : return this.read_streamed_bulk() !>
+            let length = this.parse_int(rest) !>
+            if length < 0 {
+                if length == -1 : return null
+                this.fail_protocol("Invalid negative bulk length %{length}")
+            }
+            return this.read_bytes(length.to(uint)) !>
+        }
+        if type == '=' {
+            let length = this.parse_int(rest) !>
+            if length < 0 : this.fail_protocol("Invalid negative verbatim length %{length}")
+            let data = this.read_bytes(length.to(uint)) !>
+            if data.length >= 4 && data[3] == ':' : return data.range(4, data.length - 4)
+            return data
+        }
+        if type == ':' {
+            let n = this.parse_int(rest) !>
+            return n.to(String)
+        }
+        if type == '(' {
+            if !is_valid_big_number(rest) : this.fail_protocol("Invalid RESP3 big number '" + rest + "'")
+            return rest
+        }
+        if type == ',' {
+            let f = rest.to_float() ! this.fail_protocol("Invalid RESP3 double '" + rest + "'")
+            return f.to_shortest_string()
+        }
+        if type == '#' {
+            if rest == "t" : return "1"
+            if rest == "f" : return "0"
+            this.fail_protocol("Invalid RESP3 boolean '" + rest + "'")
+        }
+        // Aggregate fallback: parse to stay synchronized
+        let val = this.finish_value_from_header(type, rest, depth) !>
+        return val.to_string_or_null()
+    }
+
+    // Reads one child item directly as ?String (for array/map direct decoders)
+    fn read_child_string_or_null(depth: uint) ?String !Error {
+        let max_depth = this.max_depth_limit()
+        if depth > max_depth : this.fail_protocol("The reply nests deeper than %{max_depth} levels")
+        let attr_frames: uint = 0
+        while true {
+            let line = this.read_line() !>
+            if line.length == 0 : this.fail_protocol("The server sent an empty line")
+            let type = line[0]
+            let rest = line.range(1, line.length - 1)
+            if type == '|' {
+                if attr_frames++ >= max_depth {
+                    this.fail_protocol("Too many consecutive RESP3 attribute frames")
+                }
+                this.skip_attributes(rest, depth + 1) !>
+                continue
+            }
+            if type == '-' {
+                if first_word(rest) == "READONLY" : this.saw_readonly = true
+                return rest
+            }
+            if type == '!' {
+                let length = this.parse_int(rest) !>
+                if length < 0 : this.fail_protocol("Invalid negative bulk error length %{length}")
+                let data = this.read_bytes(length.to(uint)) !>
+                if first_word(data) == "READONLY" : this.saw_readonly = true
+                return data
+            }
+            return this.decode_string_from_header(type, rest, depth) !>
+        }
+    }
+
+    // Direct decoder for integer replies (DEL, EXISTS, INCR, LLEN, HLEN, SCARD, ZCARD, etc.)
+    fn receive_int() int !Error {
+        let type, rest = this.next_reply_header() !>
+        if type == ':' {
+            let v = this.parse_int(rest) !>
+            this.maybe_shrink_in()
+            return v
+        }
+        let val = this.finish_value_from_header(type, rest, 0) !>
+        this.maybe_shrink_in()
+        return val.to_int()
+    }
+
+    fn receive_uint() uint !Error {
+        let v = this.receive_int() !>
+        if v < 0 : return 0
+        return v.to(uint)
+    }
+
+    // Direct decoder for flat string array / set replies (LRANGE, SMEMBERS, HKEYS, HVALS, ZRANGE, KEYS)
+    fn receive_strings() Array[String] !Error {
+        let type, rest = this.next_reply_header() !>
+        if type == '_' {
+            if rest.length != 0 : this.fail_protocol("Invalid RESP3 null payload '" + rest + "'")
+            this.maybe_shrink_in()
+            return .{}
+        }
+        if type == '*' || type == '~' {
+            if rest == "?" {
+                let out = Array[String]{}
+                let max_items = this.config.max_items
+                while true {
+                    if this.consume_stream_end() !> : break
+                    if max_items > 0 && out.length >= max_items {
+                        this.fail_protocol("Aggregate item count exceeds limit %{max_items}")
+                    }
+                    out.append((this.read_child_string_or_null(1) !>) ?? "")
+                }
+                this.maybe_shrink_in()
+                return out
+            }
+            let count = this.parse_int(rest) !>
+            if count < 0 {
+                if type == '*' && count == -1 {
+                    this.maybe_shrink_in()
+                    return .{}
+                }
+                this.fail_protocol("Invalid negative aggregate length %{count}")
+            }
+            let items_count = count.to(uint)
+            let max_items = this.config.max_items
+            if max_items > 0 && items_count > max_items {
+                this.fail_protocol("Aggregate item count %{items_count} exceeds limit %{max_items}")
+            }
+            let init_cap = items_count > MAX_PREALLOC_ITEMS ? MAX_PREALLOC_ITEMS : items_count
+            let out = Array[String].new(init_cap)
+            let i: uint = 0
+            while i++ < items_count {
+                out.append((this.read_child_string_or_null(1) !>) ?? "")
+            }
+            this.maybe_shrink_in()
+            return out
+        }
+        let val = this.finish_value_from_header(type, rest, 0) !>
+        this.maybe_shrink_in()
+        return val.to_strings()
+    }
+
+    // Direct decoder for nullable string arrays (MGET, HMGET)
+    fn receive_strings_or_null() Array[?String] !Error {
+        let type, rest = this.next_reply_header() !>
+        if type == '_' {
+            if rest.length != 0 : this.fail_protocol("Invalid RESP3 null payload '" + rest + "'")
+            this.maybe_shrink_in()
+            return .{}
+        }
+        if type == '*' || type == '~' {
+            if rest == "?" {
+                let out = Array[?String]{}
+                let max_items = this.config.max_items
+                while true {
+                    if this.consume_stream_end() !> : break
+                    if max_items > 0 && out.length >= max_items {
+                        this.fail_protocol("Aggregate item count exceeds limit %{max_items}")
+                    }
+                    out.append(this.read_child_string_or_null(1) !>)
+                }
+                this.maybe_shrink_in()
+                return out
+            }
+            let count = this.parse_int(rest) !>
+            if count < 0 {
+                if type == '*' && count == -1 {
+                    this.maybe_shrink_in()
+                    return .{}
+                }
+                this.fail_protocol("Invalid negative aggregate length %{count}")
+            }
+            let items_count = count.to(uint)
+            let max_items = this.config.max_items
+            if max_items > 0 && items_count > max_items {
+                this.fail_protocol("Aggregate item count %{items_count} exceeds limit %{max_items}")
+            }
+            let init_cap = items_count > MAX_PREALLOC_ITEMS ? MAX_PREALLOC_ITEMS : items_count
+            let out = Array[?String].new(init_cap)
+            let i: uint = 0
+            while i++ < items_count {
+                out.append(this.read_child_string_or_null(1) !>)
+            }
+            this.maybe_shrink_in()
+            return out
+        }
+        let val = this.finish_value_from_header(type, rest, 0) !>
+        this.maybe_shrink_in()
+        return val.to_strings_or_null()
+    }
+
+    // Direct decoder for HGETALL (both RESP2 flat arrays and RESP3 maps, fixed or streamed)
+    fn receive_string_map() Map[String] !Error {
+        let type, rest = this.next_reply_header() !>
+        let out: Map[String] = .{}
+        if type == '_' {
+            if rest.length != 0 : this.fail_protocol("Invalid RESP3 null payload '" + rest + "'")
+            this.maybe_shrink_in()
+            return out
+        }
+        if type == '*' || type == '%' {
+            let max_items = this.config.max_items
+            if rest == "?" {
+                let seen: uint = 0
+                while true {
+                    if this.consume_stream_end() !> : break
+                    let key = (this.read_child_string_or_null(1) !>) ?? ""
+                    seen++
+                    if max_items > 0 && seen > max_items {
+                        this.fail_protocol("Aggregate item count exceeds limit %{max_items}")
+                    }
+                    if type == '*' && this.consume_stream_end() !> : break
+                    let val = (this.read_child_string_or_null(1) !>) ?? ""
+                    seen++
+                    if max_items > 0 && seen > max_items {
+                        this.fail_protocol("Aggregate item count exceeds limit %{max_items}")
+                    }
+                    out.set(key, val)
+                }
+                this.maybe_shrink_in()
+                return out
+            }
+            let count = this.parse_int(rest) !>
+            if count < 0 {
+                if type == '*' && count == -1 {
+                    this.maybe_shrink_in()
+                    return out
+                }
+                this.fail_protocol("Invalid negative aggregate length %{count}")
+            }
+            let items_count = count.to(uint)
+            if type == '%' {
+                items_count = items_count.checked_add(items_count) ! this.fail_protocol("RESP map item count overflow")
+            }
+            if max_items > 0 && items_count > max_items {
+                this.fail_protocol("Aggregate item count %{items_count} exceeds limit %{max_items}")
+            }
+            let i: uint = 0
+            while i + 1 < items_count {
+                let key = (this.read_child_string_or_null(1) !>) ?? ""
+                let val = (this.read_child_string_or_null(1) !>) ?? ""
+                out.set(key, val)
+                i += 2
+            }
+            if i < items_count {
+                // Drop unpaired trailing item cleanly
+                this.discard_value(1) !>
+            }
+            this.maybe_shrink_in()
+            return out
+        }
+        let val = this.finish_value_from_header(type, rest, 0) !>
+        this.maybe_shrink_in()
+        return val.to_string_map()
+    }
+
+    // Direct decoder appending string bytes into `out: ByteBuffer`
+    fn receive_into(out: ByteBuffer) bool !Error {
+        let type, rest = this.next_reply_header() !>
+        if type == '_' {
+            if rest.length != 0 : this.fail_protocol("Invalid RESP3 null payload '" + rest + "'")
+            this.maybe_shrink_in()
+            return false
+        }
+        if type == '+' {
+            out.write(rest)
+            this.maybe_shrink_in()
+            return true
+        }
+        if type == '$' {
+            if rest == "?" {
+                let max_bulk = this.config.max_bulk_size
+                let total: uint = 0
+                while true {
+                    let cline = this.read_line() !>
+                    if cline.length < 2 || cline[0] != ';' {
+                        this.fail_protocol("Invalid RESP3 streamed string chunk header '" + cline + "'")
+                    }
+                    let chunk_len = this.parse_int(cline.range(1, cline.length - 1)) !>
+                    if chunk_len < 0 : this.fail_protocol("Negative RESP3 streamed string chunk length")
+                    let len = chunk_len.to(uint)
+                    if len == 0 : break
+                    total = total.checked_add(len) ! this.fail_protocol("Streamed bulk string length overflow")
+                    if max_bulk > 0 && total > max_bulk {
+                        this.fail_protocol("Bulk string length %{total} exceeds limit %{max_bulk}")
+                    }
+                    this.read_bytes_into(len, out) !>
+                }
+                this.maybe_shrink_in()
+                return true
+            }
+            let length = this.parse_int(rest) !>
+            if length < 0 {
+                if length == -1 {
+                    this.maybe_shrink_in()
+                    return false
+                }
+                this.fail_protocol("Invalid negative bulk length %{length}")
+            }
+            let ulen = length.to(uint)
+            let max_bulk = this.config.max_bulk_size
+            if max_bulk > 0 && ulen > max_bulk {
+                this.fail_protocol("Bulk string length %{ulen} exceeds limit %{max_bulk}")
+            }
+            out.reserve(ulen)
+            this.read_bytes_into(ulen, out) !>
+            this.maybe_shrink_in()
+            return true
+        }
+        // Non-string scalar or aggregate: drain cleanly before reporting type error or converting
+        if type == '*' || type == '~' || type == '%' {
+            let _ = this.finish_value_from_header(type, rest, 0) !>
+            this.maybe_shrink_in()
+            throw .type("Expected a string reply, got an aggregate")
+        }
+        let s = this.decode_string_from_header(type, rest, 0) !>
+        this.maybe_shrink_in()
+        if !isset(s) : return false
+        out.write(s)
+        return true
+    }
+
+    // Direct decoder reading into a fixed caller slice `out: local mut &[u8]`
+    fn receive_in(out: local mut &[u8]) ?uint !Error {
+        let type, rest = this.next_reply_header() !>
+        if type == '_' {
+            if rest.length != 0 : this.fail_protocol("Invalid RESP3 null payload '" + rest + "'")
+            this.maybe_shrink_in()
+            return null
+        }
+        if type == '+' {
+            this.maybe_shrink_in()
+            if rest.length > out.length {
+                throw .type("Reply length %{rest.length} exceeds destination buffer size %{out.length}")
+            }
+            copy_slice_bytes(rest, out, 0)
+            return rest.length
+        }
+        if type == '$' {
+            if rest == "?" {
+                let max_bulk = this.config.max_bulk_size
+                let written: uint = 0
+                let overflowed = false
+                while true {
+                    let cline = this.read_line() !>
+                    if cline.length < 2 || cline[0] != ';' {
+                        this.fail_protocol("Invalid RESP3 streamed string chunk header '" + cline + "'")
+                    }
+                    let chunk_len = this.parse_int(cline.range(1, cline.length - 1)) !>
+                    if chunk_len < 0 : this.fail_protocol("Negative RESP3 streamed string chunk length")
+                    let len = chunk_len.to(uint)
+                    if len == 0 : break
+                    let next_total = written.checked_add(len) ! this.fail_protocol("Streamed bulk string length overflow")
+                    if max_bulk > 0 && next_total > max_bulk {
+                        this.fail_protocol("Bulk string length %{next_total} exceeds limit %{max_bulk}")
+                    }
+                    if overflowed || next_total > out.length {
+                        overflowed = true
+                        this.skip_bytes(len) !>
+                    } else {
+                        this.read_bytes_into_slice(len, out, written) !>
+                    }
+                    written = next_total
+                }
+                this.maybe_shrink_in()
+                if overflowed {
+                    throw .type("Reply length %{written} exceeds destination buffer size %{out.length}")
+                }
+                return written
+            }
+            let length = this.parse_int(rest) !>
+            if length < 0 {
+                if length == -1 {
+                    this.maybe_shrink_in()
+                    return null
+                }
+                this.fail_protocol("Invalid negative bulk length %{length}")
+            }
+            let ulen = length.to(uint)
+            let max_bulk = this.config.max_bulk_size
+            if max_bulk > 0 && ulen > max_bulk {
+                this.fail_protocol("Bulk string length %{ulen} exceeds limit %{max_bulk}")
+            }
+            if ulen > out.length {
+                // Drain cleanly so the connection stays usable!
+                this.skip_bytes(ulen) !>
+                this.maybe_shrink_in()
+                throw .type("Reply length %{ulen} exceeds destination buffer size %{out.length}")
+            }
+            this.read_bytes_into_slice(ulen, out, 0) !>
+            this.maybe_shrink_in()
+            return ulen
+        }
+        if type == '*' || type == '~' || type == '%' {
+            let _ = this.finish_value_from_header(type, rest, 0) !>
+            this.maybe_shrink_in()
+            throw .type("Expected a string reply, got an aggregate")
+        }
+        let s = this.decode_string_from_header(type, rest, 0) !>
+        this.maybe_shrink_in()
+        if !isset(s) : return null
+        if s.length > out.length {
+            throw .type("Reply length %{s.length} exceeds destination buffer size %{out.length}")
+        }
+        copy_slice_bytes(s, out, 0)
+        return s.length
+    }
+
+    // Reads `length` bytes directly into `out[offset..offset+length]` and validates trailing CRLF
+    fn read_bytes_into_slice(length: uint, out: local mut &[u8], offset: uint) !Error {
+        let remaining = length
+        let pos = offset
+        while remaining > 0 {
+            let avail = this.data_in.length - this.read_offset
+            if avail == 0 {
+                this.fill() !>
+                continue
+            }
+            let take = avail < remaining ? avail : remaining
+            copy_slice_bytes(this.data_in.view(this.read_offset, take), out, pos)
+            this.read_offset += take
+            pos += take
+            remaining -= take
+        }
+        this.ensure(2) !>
+        if this.data_in.get(this.read_offset) != '\r' || this.data_in.get(this.read_offset + 1) != '\n' {
+            this.fail_protocol("Bulk string missing CRLF terminator")
+        }
+        this.read_offset += 2
+    }
+
+    // Direct streaming decoder writing bytes into `out: io.Writer` in O(RECV_CHUNK) RAM
+    fn receive_stream(out: io.Writer) ?uint !Error {
+        let type, rest = this.next_reply_header() !>
+        if type == '_' {
+            if rest.length != 0 : this.fail_protocol("Invalid RESP3 null payload '" + rest + "'")
+            this.maybe_shrink_in()
+            return null
+        }
+        if type == '+' {
+            if rest.length > 0 {
+                io.write_all(out, rest) ! throw .connect("Failed to write streamed reply to destination")
+            }
+            this.maybe_shrink_in()
+            return rest.length
+        }
+        if type == '$' {
+            if rest == "?" {
+                let max_bulk = this.config.max_bulk_size
+                let total: uint = 0
+                while true {
+                    let cline = this.read_line() !>
+                    if cline.length < 2 || cline[0] != ';' {
+                        this.fail_protocol("Invalid RESP3 streamed string chunk header '" + cline + "'")
+                    }
+                    let chunk_len = this.parse_int(cline.range(1, cline.length - 1)) !>
+                    if chunk_len < 0 : this.fail_protocol("Negative RESP3 streamed string chunk length")
+                    let len = chunk_len.to(uint)
+                    if len == 0 : break
+                    total = total.checked_add(len) ! this.fail_protocol("Streamed bulk string length overflow")
+                    if max_bulk > 0 && total > max_bulk {
+                        this.fail_protocol("Bulk string length %{total} exceeds limit %{max_bulk}")
+                    }
+                    this.stream_bytes_to(len, out) !>
+                }
+                this.maybe_shrink_in()
+                return total
+            }
+            let length = this.parse_int(rest) !>
+            if length < 0 {
+                if length == -1 {
+                    this.maybe_shrink_in()
+                    return null
+                }
+                this.fail_protocol("Invalid negative bulk length %{length}")
+            }
+            let ulen = length.to(uint)
+            let max_bulk = this.config.max_bulk_size
+            if max_bulk > 0 && ulen > max_bulk {
+                this.fail_protocol("Bulk string length %{ulen} exceeds limit %{max_bulk}")
+            }
+            this.stream_bytes_to(ulen, out) !>
+            this.maybe_shrink_in()
+            return ulen
+        }
+        if type == '*' || type == '~' || type == '%' {
+            let _ = this.finish_value_from_header(type, rest, 0) !>
+            this.maybe_shrink_in()
+            throw .type("Expected a string reply, got an aggregate")
+        }
+        let s = this.decode_string_from_header(type, rest, 0) !>
+        this.maybe_shrink_in()
+        if !isset(s) : return null
+        if s.length > 0 {
+            io.write_all(out, s) ! throw .connect("Failed to write streamed reply to destination")
+        }
+        return s.length
+    }
+
+    // Streams `length` bytes from `data_in`/socket to `out` and verifies trailing CRLF.
+    // If `out` fails mid-stream, drains remaining bytes so the connection stays synchronized.
+    fn stream_bytes_to(length: uint, out: io.Writer) !Error {
+        let remaining = length
+        let write_failed = false
+        while remaining > 0 {
+            let avail = this.data_in.length - this.read_offset
+            if avail == 0 {
+                this.fill() !>
+                continue
+            }
+            let take = avail < remaining ? avail : remaining
+            if !write_failed {
+                io.write_all(out, this.data_in.view(this.read_offset, take)) ! {
+                    write_failed = true
+                }
+            }
+            this.read_offset += take
+            remaining -= take
+        }
+        this.ensure(2) !>
+        if this.data_in.get(this.read_offset) != '\r' || this.data_in.get(this.read_offset + 1) != '\n' {
+            this.fail_protocol("Bulk string missing CRLF terminator")
+        }
+        this.read_offset += 2
+        if write_failed : throw .connect("Failed to write streamed reply to destination")
+    }
+
+    // Fallback parser for completing a Value whose header line was already consumed
+    fn finish_value_from_header(type: u8, rest: String, depth: uint) Value !Error {
+        if type == '+' : return Value { type: TYPE.string, string_value: rest }
+        if type == ':' : return Value { type: TYPE.int, int_value: this.parse_int(rest) !> }
+        if type == '_' {
+            if rest.length != 0 : this.fail_protocol("Invalid RESP3 null payload '" + rest + "'")
+            return Value.null()
+        }
+        if type == '#' {
+            if rest == "t" : return Value { type: TYPE.bool, bool_value: true }
+            if rest == "f" : return Value { type: TYPE.bool, bool_value: false }
+            this.fail_protocol("Invalid RESP3 boolean '" + rest + "'")
+        }
+        if type == '(' {
+            if !is_valid_big_number(rest) : this.fail_protocol("Invalid RESP3 big number '" + rest + "'")
+            return Value { type: TYPE.big_number, string_value: rest }
+        }
+        if type == ',' {
+            let f = rest.to_float() ! this.fail_protocol("Invalid RESP3 double '" + rest + "'")
+            return Value { type: TYPE.float, float_value: f }
+        }
+        if type == '$' && rest == "?" {
+            return Value { type: TYPE.string, string_value: this.read_streamed_bulk() !> }
+        }
+        if type == '$' || type == '=' {
+            let length = this.parse_int(rest) !>
+            if length < 0 {
+                if type == '$' && length == -1 : return Value.null()
+                this.fail_protocol("Invalid negative bulk length %{length}")
+            }
+            let data = this.read_bytes(length.to(uint)) !>
+            if type == '=' {
+                if data.length >= 4 && data[3] == ':' {
+                    return Value { type: TYPE.verbatim, string_value: data.range(4, data.length - 4), code: data.range(0, 3) }
+                }
+                return Value { type: TYPE.verbatim, string_value: data }
+            }
+            return Value { type: TYPE.string, string_value: data }
+        }
+        if type == '*' || type == '~' || type == '>' || type == '%' {
+            let value_type = TYPE.array
+            if type == '~' : value_type = TYPE.set
+            else if type == '>' : value_type = TYPE.push
+            else if type == '%' : value_type = TYPE.map
+            return this.read_aggregate_body(value_type, type, rest, depth) !>
+        }
+        this.fail_protocol("The server sent a reply of unknown type '" + type.to_ascii_string() + "'")
+    }
+
+    //
+    // Internal fast-path dispatchers used by command traits on Connection
+    //
+
+    fn fast_get(key: String) ?String !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(2)
+        this.write_bulk_str("GET")
+        this.write_bulk_str(key)
+        this.flush() !>
+        return this.receive_string_or_null() !>
+    }
+
+    fn fast_set(key: String, value: String, expire_seconds: uint, expire_ms: uint, if_not_exists: bool, if_exists: bool, keep_ttl: bool) bool !Error {
+        return this.set_bytes(key, value, expire_seconds, expire_ms, if_not_exists, if_exists, keep_ttl) !>
+    }
+
+    fn fast_mget(keys: Array[String]) Array[?String] !Error {
+        if keys.length == 0 : return .{}
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(1 + keys.length)
+        this.write_bulk_str("MGET")
+        each keys as k : this.write_bulk_str(k)
+        this.flush() !>
+        return this.receive_strings_or_null() !>
+    }
+
+    fn fast_hgetall(key: String) Map[String] !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(2)
+        this.write_bulk_str("HGETALL")
+        this.write_bulk_str(key)
+        this.flush() !>
+        return this.receive_string_map() !>
+    }
+
+    fn fast_lrange(key: String, start: int, stop: int) Array[String] !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(4)
+        this.write_bulk_str("LRANGE")
+        this.write_bulk_str(key)
+        this.write_bulk_int(start)
+        this.write_bulk_int(stop)
+        this.flush() !>
+        return this.receive_strings() !>
+    }
+
+    fn fast_smembers(key: String) Array[String] !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(2)
+        this.write_bulk_str("SMEMBERS")
+        this.write_bulk_str(key)
+        this.flush() !>
+        return this.receive_strings() !>
+    }
+
+    fn fast_zrange(key: String, start: int, stop: int, reverse: bool) Array[String] !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(reverse ? 5 : 4)
+        this.write_bulk_str("ZRANGE")
+        this.write_bulk_str(key)
+        this.write_bulk_int(start)
+        this.write_bulk_int(stop)
+        if reverse : this.write_bulk_str("REV")
+        this.flush() !>
+        return this.receive_strings() !>
+    }
+
+    fn fast_int_key(cmd: String, key: String) int !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(2)
+        this.write_bulk_str(cmd)
+        this.write_bulk_str(key)
+        this.flush() !>
+        return this.receive_int() !>
+    }
+
+    fn fast_int_key_int(cmd: String, key: String, amount: int) int !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(3)
+        this.write_bulk_str(cmd)
+        this.write_bulk_str(key)
+        this.write_bulk_int(amount)
+        this.flush() !>
+        return this.receive_int() !>
+    }
+
+    fn fast_str_key_str(cmd: String, key: String, arg: String) ?String !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(3)
+        this.write_bulk_str(cmd)
+        this.write_bulk_str(key)
+        this.write_bulk_str(arg)
+        this.flush() !>
+        return this.receive_string_or_null() !>
+    }
+
+    fn fast_int_key_str_str(cmd: String, key: String, a: String, b: String) int !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(4)
+        this.write_bulk_str(cmd)
+        this.write_bulk_str(key)
+        this.write_bulk_str(a)
+        this.write_bulk_str(b)
+        this.flush() !>
+        return this.receive_int() !>
+    }
+}
+
+fn copy_slice_bytes(src: local &[u8], dst: local mut &[u8], dst_offset: uint) {
+    let i: uint = 0
+    while i < src.length {
+        dst[dst_offset + i] = src[i]
+        i++
+    }
+}
+
+extend Cluster {
+
+    /// Zero-copy `SET` taking byte slices directly, routed by `key_slot_bytes(key)`.
+    + fn set_bytes(key: local &[u8], value: local &[u8], expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error {
+        let slot = key_slot_bytes(key).to(int)
+        let ask: ?Node = null
+        let redirects: uint = 0
+        let retries: uint = 0
+        while true {
+            let target = ask
+            if !isset(target) : target = this.node_for_slot(slot, false) !>
+            let asking = isset(ask)
+            ask = null
+            let con = target.pool.get() ! {
+                if !(E is .connect) && !(E is .closed) : throw E
+                if retries >= this.config.max_retries : throw E
+                this.wait(retries++)
+                this.refresh() _
+                continue
+            }
+            if asking {
+                con.write_array_header(1)
+                con.write_bulk_str("ASKING")
+            }
+            con.write_set_bytes_cmd(key, value, expire_seconds, expire_ms, if_not_exists, if_exists, keep_ttl)
+            con.flush() ! {
+                target.pool.put(con)
+                if !(E is .connect) && !(E is .closed) : throw E
+                if retries >= this.config.max_retries : throw E
+                this.wait(retries++)
+                this.refresh() _
+                continue
+            }
+            if asking {
+                con.receive() ! {
+                    con.close()
+                    target.pool.put(con)
+                    if !(E is .connect) && !(E is .closed) : throw E
+                    if retries >= this.config.max_retries : throw E
+                    this.wait(retries++)
+                    this.refresh() _
+                    continue
+                }
+            }
+            let ok = con.receive_ok_or_null() ! {
+                let err = E
+                if err is .connect || err is .closed {
+                    con.close()
+                    target.pool.put(con)
+                    if retries >= this.config.max_retries : throw err
+                    this.wait(retries++)
+                    this.refresh() _
+                    continue
+                }
+                target.pool.put(con)
+                if err is .cluster {
+                    let code = err.error_code
+                    if code == "MOVED" || code == "ASK" {
+                        if redirects++ >= this.config.max_redirects : throw err
+                        let moved_slot, address = parse_cluster_error_redirect(err.message, target.address, slot.to(uint))
+                        let node = this.node(address)
+                        if code == "ASK" {
+                            ask = node
+                            continue
+                        }
+                        this.moved(moved_slot, node)
+                        continue
+                    }
+                    if code == "TRYAGAIN" || code == "CLUSTERDOWN" {
+                        if retries >= this.config.max_retries : throw err
+                        this.wait(retries++)
+                        if code == "CLUSTERDOWN" : this.refresh() _
+                        continue
+                    }
+                }
+                throw err
+            }
+            target.pool.put(con)
+            return ok
+        }
+    }
+
+    /// Zero-copy `GET` taking a byte slice key, routed by `key_slot_bytes(key)`.
+    + fn get_bytes(key: local &[u8]) ?ByteBuffer !Error {
+        let buf = ByteBuffer.new()
+        let found = this.get_into(key, buf) !>
+        if !found : return null
+        return buf
+    }
+
+    /// Buffer-reusing `GET` routed to the cluster slot of `key`.
+    + fn get_into(key: local &[u8], out: ByteBuffer) bool !Error {
+        let start_len = out.length
+        let n = this.get_stream(key, out) ! {
+            out.truncate(start_len)
+            throw E
+        }
+        return isset(n)
+    }
+
+    /// Streams the value of `key` directly from the owning cluster node into `out` in O(64KB)
+    /// memory. Follows `MOVED` / `ASK` redirects before writing any bytes to `out`.
+    + fn get_stream(key: local &[u8], out: io.Writer) ?uint !Error {
+        let slot = key_slot_bytes(key).to(int)
+        let ask: ?Node = null
+        let redirects: uint = 0
+        let retries: uint = 0
+        while true {
+            let target = ask
+            if !isset(target) : target = this.node_for_slot(slot, this.config.read_from_replicas) !>
+            let asking = isset(ask)
+            ask = null
+            let con = target.pool.get() ! {
+                if !(E is .connect) && !(E is .closed) : throw E
+                if retries >= this.config.max_retries : throw E
+                this.wait(retries++)
+                this.refresh() _
+                continue
+            }
+            if asking {
+                con.write_array_header(1)
+                con.write_bulk_str("ASKING")
+            }
+            con.write_array_header(2)
+            con.write_bulk_str("GET")
+            con.write_bulk_bytes(key)
+            con.flush() ! {
+                target.pool.put(con)
+                if !(E is .connect) && !(E is .closed) : throw E
+                if retries >= this.config.max_retries : throw E
+                this.wait(retries++)
+                this.refresh() _
+                continue
+            }
+            if asking {
+                con.receive() ! {
+                    con.close()
+                    target.pool.put(con)
+                    if !(E is .connect) && !(E is .closed) : throw E
+                    if retries >= this.config.max_retries : throw E
+                    this.wait(retries++)
+                    this.refresh() _
+                    continue
+                }
+            }
+            let written = con.receive_stream(out) ! {
+                let err = E
+                if err is .connect || err is .closed {
+                    con.close()
+                    target.pool.put(con)
+                    if retries >= this.config.max_retries : throw err
+                    this.wait(retries++)
+                    this.refresh() _
+                    continue
+                }
+                target.pool.put(con)
+                if err is .cluster {
+                    let code = err.error_code
+                    if code == "MOVED" || code == "ASK" {
+                        if redirects++ >= this.config.max_redirects : throw err
+                        let moved_slot, address = parse_cluster_error_redirect(err.message, target.address, slot.to(uint))
+                        let node = this.node(address)
+                        if code == "ASK" {
+                            ask = node
+                            continue
+                        }
+                        this.moved(moved_slot, node)
+                        continue
+                    }
+                    if code == "TRYAGAIN" || code == "CLUSTERDOWN" {
+                        if retries >= this.config.max_retries : throw err
+                        this.wait(retries++)
+                        if code == "CLUSTERDOWN" : this.refresh() _
+                        continue
+                    }
+                }
+                throw err
+            }
+            target.pool.put(con)
+            return written
+        }
+    }
+
+    // Internal dispatchers matching Connection's fast-path trait hooks
+    fn fast_get(key: String) ?String !Error {
+        return (this.run(.{ "GET", key }) !>).to_string_or_null()
+    }
+    fn fast_set(key: String, value: String, expire_seconds: uint, expire_ms: uint, if_not_exists: bool, if_exists: bool, keep_ttl: bool) bool !Error {
+        return this.set_bytes(key, value, expire_seconds, expire_ms, if_not_exists, if_exists, keep_ttl) !>
+    }
+    fn fast_mget(keys: Array[String]) Array[?String] !Error {
+        if keys.length == 0 : return .{}
+        let args = Array[String]{ "MGET" }
+        args.append_many(keys)
+        return (this.run(args) !>).to_strings_or_null()
+    }
+    fn fast_hgetall(key: String) Map[String] !Error {
+        return (this.run(.{ "HGETALL", key }) !>).to_string_map()
+    }
+    fn fast_lrange(key: String, start: int, stop: int) Array[String] !Error {
+        return (this.run(.{ "LRANGE", key, start, stop }) !>).to_strings()
+    }
+    fn fast_smembers(key: String) Array[String] !Error {
+        return (this.run(.{ "SMEMBERS", key }) !>).to_strings()
+    }
+    fn fast_zrange(key: String, start: int, stop: int, reverse: bool) Array[String] !Error {
+        let args = Array[String]{ "ZRANGE", key, start, stop }
+        if reverse : args.append("REV")
+        return (this.run(args) !>).to_strings()
+    }
+    fn fast_int_key(cmd: String, key: String) int !Error {
+        return (this.run(.{ cmd, key }) !>).to_int()
+    }
+    fn fast_int_key_int(cmd: String, key: String, amount: int) int !Error {
+        return (this.run(.{ cmd, key, amount }) !>).to_int()
+    }
+    fn fast_str_key_str(cmd: String, key: String, arg: String) ?String !Error {
+        return (this.run(.{ cmd, key, arg }) !>).to_string_or_null()
+    }
+    fn fast_int_key_str_str(cmd: String, key: String, a: String, b: String) int !Error {
+        return (this.run(.{ cmd, key, a, b }) !>).to_int()
+    }
+}
+
+// Extracts target node address from a `.cluster` redirect error message created by `throw_reply_error`
+fn parse_cluster_error_redirect(message: String, from: String, fallback_slot: uint) (uint, String) {
+    let open = message.index_of_byte('(') !? 0
+    if open > 0 {
+        let close = message.index_of_byte(')', open + 1) !? 0
+        if close > open + 1 {
+            let addr = message.range(open + 1, close - open - 1)
+            if addr.length > 0 && addr[0] == ':' {
+                addr = host_of(from) + addr
+            }
+            return (fallback_slot, addr)
+        }
+    }
+    return (fallback_slot, from)
+}

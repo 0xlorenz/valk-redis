@@ -1,0 +1,409 @@
+use redis
+use valk.net
+use valk.time
+
+// Accepts one connection and stalls for `delay_ms` without replying
+fn stalling_server(delay_ms: uint) (atomic net.TcpServer, u16) !net.NetError {
+    let server = net.tcp_server("127.0.0.1", 0) !>
+    let port = (server.local_address() !>).port
+    co stall_once(server, delay_ms)
+    return (server, port)
+}
+
+fn stall_once(server: atomic net.TcpServer, delay_ms: uint) {
+    let con = server.accept(5000) ! return
+    time.sleep_ms(delay_ms)
+    con.close() _
+}
+
+test "RESP parser rejects malformed CRLF and types" {
+    // Missing \r before \n on simple line
+    {
+        let server, port = canned_server("+OK\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "PING" }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+        assert(con.tainted)
+    }
+
+    // Missing CRLF after bulk string bytes
+    {
+        let server, port = canned_server("$3\r\nabcXX") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.get("k") ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+        assert(con.tainted)
+    }
+
+    // Invalid RESP3 bool
+    {
+        let server, port = canned_server("#yes\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "PING" }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+    }
+
+    // Invalid RESP3 float
+    {
+        let server, port = canned_server(",not-a-float\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "PING" }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+    }
+
+    // Invalid RESP3 null payload
+    {
+        let server, port = canned_server("_extra\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "PING" }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+    }
+
+    // Invalid RESP3 big number
+    {
+        let server, port = canned_server("(123abc\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "PING" }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+    }
+
+    // Invalid negative bulk/aggregate lengths
+    {
+        let server, port = canned_server("$-2\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "GET", "k" }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+    }
+    {
+        let server, port = canned_server("%-1\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "HGETALL", "k" }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+    }
+}
+
+test "RESP parser DoS limits and attribute frame hardening" {
+    // Negative RESP3 attribute count must be rejected immediately (not wrap/loop)
+    {
+        let server, port = canned_server("|-1\r\n+OK\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "PING" }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+    }
+
+    // Chained |0\r\n attribute frames must hit depth limit instead of recursing forever
+    {
+        let server, port = canned_server("|0\r\n|0\r\n|0\r\n|0\r\n|0\r\n+OK\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = redis.connect_with(redis.Config { host: "127.0.0.1", port: port.to(u32), max_depth: 3 }) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "PING" }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+    }
+
+    // Nesting depth limit
+    {
+        let server, port = canned_server("*1\r\n*1\r\n*1\r\n*1\r\n*1\r\n+deep\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = redis.connect_with(redis.Config { host: "127.0.0.1", port: port.to(u32), max_depth: 3 }) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "PING" }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+    }
+
+    // max_bulk_size limit
+    {
+        let server, port = canned_server("$32\r\n01234567890123456789012345678901\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = redis.connect_with(redis.Config { host: "127.0.0.1", port: port.to(u32), max_bulk_size: 16 }) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "GET", "k" }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+    }
+
+    // max_line_length limit
+    {
+        let server, port = canned_server("+012345678901234567890123456789\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = redis.connect_with(redis.Config { host: "127.0.0.1", port: port.to(u32), max_line_length: 16 }) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "PING" }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+    }
+
+    // max_items limit and bogus huge array count OOM protection
+    {
+        let server, port = canned_server("*1000000000\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = redis.connect_with(redis.Config { host: "127.0.0.1", port: port.to(u32), max_items: 100 }) ! { assert(false) return }
+        defer con.close()
+        let failed = false
+        con.run(.{ "LRANGE", "k", 0, -1 }) ! {
+            assert(E is .protocol)
+            failed = true
+        }
+        assert(failed)
+    }
+}
+
+test "RESP3 attributes, verbatim, big_number, NaN/Inf, streamed replies, and bounded pushes" {
+    // Attributes before reply + verbatim string
+    {
+        let server, port = canned_server("|1\r\n+ttl\r\n:42\r\n=15\r\ntxt:Some string\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let v = con.run(.{ "PING" }) ! { assert(false) return }
+        assert(v.type == redis.TYPE.verbatim)
+        assert(v.code == "txt")
+        assert(v.to_string() == "Some string")
+    }
+
+    // Streamed attributes before big number
+    {
+        let server, port = canned_server("|?\r\n+k\r\n+v\r\n.\r\n(3492890328409238509324850943850943825024385\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let v = con.run(.{ "PING" }) ! { assert(false) return }
+        assert(v.type == redis.TYPE.big_number)
+        assert(v.to_string() == "3492890328409238509324850943850943825024385")
+    }
+
+    // RESP3 special doubles: inf, -inf, nan
+    {
+        let server, port = canned_server("*3\r\n,inf\r\n,-inf\r\n,nan\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let v = con.run(.{ "PING" }) ! { assert(false) return }
+        assert(v.count == 3)
+        let pos_inf = (v.get(0) ! { assert(false) return }).to_float()
+        let neg_inf = (v.get(1) ! { assert(false) return }).to_float()
+        let nan_val = (v.get(2) ! { assert(false) return }).to_float()
+        assert(pos_inf.is_infinite() && pos_inf > 0)
+        assert(neg_inf.is_infinite() && neg_inf < 0)
+        assert(nan_val.is_nan())
+    }
+
+    // RESP3 streamed bulk string via run(), get_into(), and get_stream()
+    {
+        let server, port = canned_server("$?\r\n;5\r\nhello\r\n;6\r\n world\r\n;0\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let v = con.run(.{ "GET", "k" }) ! { assert(false) return }
+        assert(v.type == redis.TYPE.string)
+        assert(v.to_string() == "hello world")
+    }
+    {
+        let server, port = canned_server("$?\r\n;4\r\nvalk\r\n;6\r\n-redis\r\n;0\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let out = ByteBuffer.new()
+        let n = con.get_stream("k", out) ! { assert(false) return }
+        assert(n == 10)
+        assert(out == "valk-redis")
+    }
+
+    // RESP3 streamed aggregates (*?, %?, ~?)
+    {
+        let server, port = canned_server("*?\r\n+a\r\n+b\r\n.\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let v = con.run(.{ "LRANGE", "k", 0, -1 }) ! { assert(false) return }
+        assert(v.type == redis.TYPE.array)
+        assert(v.count == 2)
+        assert((v.get(0) !? redis.Value.null()).to_string() == "a")
+        assert((v.get(1) !? redis.Value.null()).to_string() == "b")
+    }
+    {
+        let server, port = canned_server("%?\r\n+f1\r\n+v1\r\n+f2\r\n+v2\r\n.\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let m = con.hgetall("k") ! { assert(false) return }
+        assert(m.length == 2)
+        assert((m.get("f1") !? "") == "v1")
+        assert((m.get("f2") !? "") == "v2")
+    }
+    {
+        let server, port = canned_server("~?\r\n+x\r\n+y\r\n.\r\n") ! { assert(false) return }
+        defer server.close() _
+        let con = connect_to(port) ! { assert(false) return }
+        defer con.close()
+        let v = con.run(.{ "SMEMBERS", "k" }) ! { assert(false) return }
+        assert(v.type == redis.TYPE.set)
+        assert(v.count == 2)
+    }
+
+    // Bounded max_pushes drops oldest pushes instead of growing unboundedly
+    {
+        let wire = ">3\r\n$7\r\nmessage\r\n$1\r\nc\r\n$1\r\n1\r\n"
+            + ">3\r\n$7\r\nmessage\r\n$1\r\nc\r\n$1\r\n2\r\n"
+            + ">3\r\n$7\r\nmessage\r\n$1\r\nc\r\n$1\r\n3\r\n"
+            + "+PONG\r\n"
+        let server, port = canned_server(wire) ! { assert(false) return }
+        defer server.close() _
+        let con = redis.connect_with(redis.Config { host: "127.0.0.1", port: port.to(u32), max_pushes: 2 }) ! { assert(false) return }
+        defer con.close()
+        let r = con.run(.{ "PING" }) ! { assert(false) return }
+        assert(r.to_string() == "PONG")
+        // Oldest ("1") was dropped; "2" and "3" remain
+        let m1 = con.next_message(100) ! { assert(false) return }
+        let m2 = con.next_message(100) ! { assert(false) return }
+        assert(isset(m1) && m1.data == "2")
+        assert(isset(m2) && m2.data == "3")
+    }
+}
+
+test "Handshake enforces connect timeout on hung server" {
+    let server, port = stalling_server(1500) ! { assert(false) return }
+    defer server.close() _
+
+    // Password forces AUTH during init(), which must time out at timeout_ms
+    let failed = false
+    redis.connect_with(redis.Config {
+        host: "127.0.0.1"
+        port: port.to(u32)
+        password: "secret"
+        timeout_ms: 150
+    }) ! {
+        assert(E is .timeout)
+        failed = true
+    }
+    assert(failed)
+}
+
+test "URL validation, port bounds, and unified query parameters" {
+    // Valid unified query params on redis://
+    let cfg = redis.config_from_url("redis://127.0.0.1:6399/?db=9&username=alice&password=pw&protocol=3&client_name=app1&read_timeout_ms=1500&write_timeout_ms=2500") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(cfg.host == "127.0.0.1")
+    assert(cfg.port == 6399)
+    assert(cfg.db == 9)
+    assert(cfg.username == "alice")
+    assert(cfg.password == "pw")
+    assert(cfg.protocol == 3)
+    assert(cfg.client_name == "app1")
+    assert(cfg.read_timeout_ms == 1500)
+    assert(cfg.write_timeout_ms == 2500)
+
+    // Invalid protocol on redis:// and unix://
+    let bad_proto_tcp = false
+    redis.config_from_url("redis://127.0.0.1:6399/?protocol=4") ! {
+        assert(E is .connect)
+        bad_proto_tcp = true
+    }
+    assert(bad_proto_tcp)
+
+    let bad_proto_unix = false
+    redis.config_from_url("unix:///tmp/r.sock?protocol=1") ! {
+        assert(E is .connect)
+        bad_proto_unix = true
+    }
+    assert(bad_proto_unix)
+
+    // Invalid port bounds in connect_with
+    let bad_port_zero = false
+    redis.connect_with(redis.Config { host: "127.0.0.1", port: 0 }) ! {
+        assert(E is .connect)
+        bad_port_zero = true
+    }
+    assert(bad_port_zero)
+
+    let bad_port_high = false
+    redis.connect_with(redis.Config { host: "127.0.0.1", port: 70000 }) ! {
+        assert(E is .connect)
+        bad_port_high = true
+    }
+    assert(bad_port_high)
+
+    // IPv6 sentinel addresses parse cleanly (brackets and bare IPv6)
+    let ipv6_failed = false
+    redis.connect_sentinel(redis.SentinelConfig {
+        sentinels: .{ "[::1]:26399" }
+        master_name: "mymaster"
+        timeout_ms: 200
+    }) ! {
+        assert(E is .connect)
+        assert(E.message.contains("[::1]:26399"))
+        ipv6_failed = true
+    }
+    assert(ipv6_failed)
+}

@@ -45,12 +45,28 @@ use valk.url
     + db: uint (0)
     /// The ACL user name, or "" to log in with the password alone.
     + username: String ("")
-    /// How long connecting may take, in milliseconds.
+    /// How long connecting and the initial handshake may take, in milliseconds.
     + timeout_ms: uint (5000)
+    /// Default socket read timeout after connecting, in milliseconds. 0 waits forever.
+    + read_timeout_ms: uint (0)
+    /// Default socket write timeout after connecting, in milliseconds. 0 waits forever.
+    + write_timeout_ms: uint (0)
+    /// Client name sent with `CLIENT SETNAME` during connection setup, or "" to skip.
+    + client_name: String ("")
     /// The protocol to speak: 2 or 3.
     + protocol: uint (2)
     /// TLS settings, or null for a connection without TLS.
     + tls: ?TlsOptions (null)
+    /// Maximum nesting depth of a RESP reply before it is refused. 0 uses the default (64).
+    + max_depth: uint (64)
+    /// Maximum size of a single bulk string reply in bytes. 0 removes the limit.
+    + max_bulk_size: uint (536870912)
+    /// Maximum length of a single RESP header/simple-string line in bytes. 0 removes the limit.
+    + max_line_length: uint (65536)
+    /// Maximum number of items in a single RESP array, set, map, or push. 0 removes the limit.
+    + max_items: uint (1048576)
+    /// Maximum number of queued out-of-band push messages kept before dropping the oldest. 0 removes the limit.
+    + max_pushes: uint (4096)
 }
 
 /// Opens a connection and logs in.
@@ -106,6 +122,9 @@ use valk.url
 }
 
 /// Reads a `redis://`, `rediss://` or `unix://` URL as a `Config`, for a pool or a changed setting.
+///
+/// Supported query parameters on all schemes: `db`, `username`, `password`, `protocol` (2 or 3),
+/// `client_name`, `read_timeout_ms`, and `write_timeout_ms`.
 + fn config_from_url(text: String, timeout_ms: uint (5000)) Config !Error {
     let parts = url.parse(text)
     if parts.scheme == "unix" {
@@ -116,34 +135,14 @@ use valk.url
         if socket_path.length == 0 {
             throw .connect("The unix URL has no socket path")
         }
-        let password = url.decode(parts.password)
-        let username = url.decode(parts.user)
-        let db: uint = 0
-        let protocol: uint = 2
-        if parts.query.length > 0 {
-            each parts.query.split("&") as pair {
-                let split = pair.index_of_byte('=') ! continue
-                let key = pair.range(0, split)
-                let val = pair.range(split + 1, pair.length - split - 1)
-                if key == "db" {
-                    db = val.to_uint() ! throw .connect("'" + val + "' is not a database number")
-                } else if key == "password" {
-                    password = url.decode(val)
-                } else if key == "username" {
-                    username = url.decode(val)
-                } else if key == "protocol" {
-                    protocol = val.to_uint() ! throw .connect("The protocol in the URL is not 2 or 3")
-                }
-            }
-        }
-        return Config {
+        let config = Config {
             unix_socket: socket_path
-            password: password
-            username: username
-            db: db
-            protocol: protocol
+            password: url.decode(parts.password)
+            username: url.decode(parts.user)
             timeout_ms: timeout_ms
         }
+        apply_url_query(config, parts.query) !>
+        return config
     }
 
     let tls: ?TlsOptions = null
@@ -152,28 +151,52 @@ use valk.url
         throw .connect("'" + parts.scheme + "' is not a redis URL scheme")
     }
 
+    let raw_port = parts.port ?? 6379
+    if raw_port == 0 || raw_port > 65535 {
+        throw .connect("Invalid TCP port %{raw_port} in URL")
+    }
+
     let db: uint = 0
     let path = parts.path.trim("/")
     if path.length > 0 {
         db = path.to_uint() ! throw .connect("'" + path + "' is not a database number")
     }
-    let protocol: uint = 2
-    if parts.query.length > 0 {
-        each parts.query.split("&") as pair {
-            let split = pair.index_of_byte('=') ! continue
-            if pair.range(0, split) != "protocol" : continue
-            protocol = pair.range(split + 1, pair.length - split - 1).to_uint() ! throw .connect("The protocol in the URL is not 2 or 3")
-        }
-    }
 
-    return Config {
+    let config = Config {
         host: parts.host.length > 0 ? parts.host.trim("[").trim("]") : "127.0.0.1"
-        port: (parts.port ?? 6379).to(u32)
+        port: raw_port.to(u32)
         password: url.decode(parts.password)
         username: url.decode(parts.user)
         db: db
-        protocol: protocol
         timeout_ms: timeout_ms
         tls: tls
+    }
+    apply_url_query(config, parts.query) !>
+    return config
+}
+
+fn apply_url_query(config: Config, query: String) !Error {
+    if query.length == 0 : return
+    each query.split("&") as pair {
+        let split = pair.index_of_byte('=') ! continue
+        let key = pair.range(0, split)
+        let val = pair.range(split + 1, pair.length - split - 1)
+        if key == "db" {
+            config.db = val.to_uint() ! throw .connect("'" + val + "' is not a database number")
+        } else if key == "password" {
+            config.password = url.decode(val)
+        } else if key == "username" {
+            config.username = url.decode(val)
+        } else if key == "protocol" {
+            let proto = val.to_uint() ! throw .connect("The protocol in the URL is not 2 or 3")
+            if proto != 2 && proto != 3 : throw .connect("The protocol in the URL is not 2 or 3")
+            config.protocol = proto
+        } else if key == "client_name" {
+            config.client_name = url.decode(val)
+        } else if key == "read_timeout_ms" {
+            config.read_timeout_ms = val.to_uint() ! throw .connect("'" + val + "' is not a valid read_timeout_ms")
+        } else if key == "write_timeout_ms" {
+            config.write_timeout_ms = val.to_uint() ! throw .connect("'" + val + "' is not a valid write_timeout_ms")
+        }
     }
 }

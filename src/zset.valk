@@ -39,13 +39,27 @@ trait ZsetCommands {
         if reply.is_null() : return null
         return reply.to_float()
     }
+    /// Returns the scores of several members; a missing member becomes null. Needs Redis 6.2 or newer.
+    + fn zmscore(key: String, members: Array[String]) Array[?float] !Error {
+        if members.length == 0 : return .{}
+        let args = Array[String]{ "ZMSCORE", key }
+        args.append_many(members)
+        let reply = this.run(args) !>
+        let out = Array[?float].new(members.length)
+        each reply.to_array() as item {
+            if item.is_null() : out.append(null)
+            else : out.append(item.to_float())
+        }
+        return out
+    }
     /// Adds `amount` to the score of a member and returns its new score.
     + fn zincr_by(key: String, amount: float, member: String) float !Error {
         return (this.run(.{ "ZINCRBY", key, amount.to_shortest_string(), member }) !>).to_float()
     }
     /// Returns how many members a sorted set has.
     + fn zcard(key: String) uint !Error {
-        return (this.run(.{ "ZCARD", key }) !>).to_uint()
+        let v = this.fast_int_key("ZCARD", key) !>
+        return v > 0 ? v.to(uint) : 0
     }
     /// Returns how many members have a score between `min` and `max`.
     ///
@@ -70,24 +84,28 @@ trait ZsetCommands {
     /// Returns the members between two positions, lowest score first.
     ///
     /// Negative positions count from the end, so `zrange(key, 0, -1)` is every member.
+    /// Setting `reverse: true` uses `ZRANGE ... REV`, which needs Redis 6.2 or newer.
     + fn zrange(key: String, start: int (0), stop: int (-1), reverse: bool (false)) Array[String] !Error {
-        let args = Array[String]{ "ZRANGE", key, start, stop }
-        if reverse : args.append("REV")
-        return (this.run(args) !>).to_strings()
+        return this.fast_zrange(key, start, stop, reverse) !>
     }
     /// The same as `zrange`, with the score of every member.
+    ///
+    /// Setting `reverse: true` uses `ZRANGE ... REV`, which needs Redis 6.2 or newer.
     + fn zrange_with_scores(key: String, start: int (0), stop: int (-1), reverse: bool (false)) Array[ScoredMember] !Error {
         let args = Array[String]{ "ZRANGE", key, start, stop }
         if reverse : args.append("REV")
         args.append("WITHSCORES")
         return scored_members(this.run(args) !>)
     }
-    /// Returns the members with a score between `min` and `max`, lowest score first.
+    /// Returns the members with a score between `min` and `max`.
     ///
-    /// The bounds are written as in `zcount`. `count` above 0 returns at most that many members,
-    /// starting at `offset`.
-    + fn zrange_by_score(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0)) Array[String] !Error {
-        let args = Array[String]{ "ZRANGEBYSCORE", key, min, max }
+    /// Lowest score first by default; set `reverse: true` for highest score first (`min` is
+    /// still the lower bound and `max` the upper bound). `count` above 0 returns at most that
+    /// many members, starting at `offset`.
+    + fn zrange_by_score(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0), reverse: bool (false)) Array[String] !Error {
+        let args = reverse
+            ? Array[String]{ "ZREVRANGEBYSCORE", key, max, min }
+            : Array[String]{ "ZRANGEBYSCORE", key, min, max }
         if count > 0 {
             args.append("LIMIT")
             args.append(offset)
@@ -96,8 +114,10 @@ trait ZsetCommands {
         return (this.run(args) !>).to_strings()
     }
     /// The same as `zrange_by_score`, with the score of every member.
-    + fn zrange_by_score_with_scores(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0)) Array[ScoredMember] !Error {
-        let args = Array[String]{ "ZRANGEBYSCORE", key, min, max, "WITHSCORES" }
+    + fn zrange_by_score_with_scores(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0), reverse: bool (false)) Array[ScoredMember] !Error {
+        let args = reverse
+            ? Array[String]{ "ZREVRANGEBYSCORE", key, max, min, "WITHSCORES" }
+            : Array[String]{ "ZRANGEBYSCORE", key, min, max, "WITHSCORES" }
         if count > 0 {
             args.append("LIMIT")
             args.append(offset)
@@ -118,9 +138,48 @@ trait ZsetCommands {
     + fn zpopmin(key: String) ?ScoredMember !Error {
         return first_scored_member(this.run(.{ "ZPOPMIN", key }) !>)
     }
+    /// Takes up to `count` members with the lowest scores off the set.
+    + fn zpopmin_many(key: String, count: uint) Array[ScoredMember] !Error {
+        if count == 0 : return .{}
+        return scored_members(this.run(.{ "ZPOPMIN", key, count }) !>)
+    }
     /// Takes the member with the highest score off the set, or null when it is empty.
     + fn zpopmax(key: String) ?ScoredMember !Error {
         return first_scored_member(this.run(.{ "ZPOPMAX", key }) !>)
+    }
+    /// Takes up to `count` members with the highest scores off the set.
+    + fn zpopmax_many(key: String, count: uint) Array[ScoredMember] !Error {
+        if count == 0 : return .{}
+        return scored_members(this.run(.{ "ZPOPMAX", key, count }) !>)
+    }
+    /// Computes the union of `keys`, stores it in `to`, and returns the resulting cardinality.
+    ///
+    /// Optional `weights` multiply each input set's scores; `aggregate` may be `"SUM"`, `"MIN"`,
+    /// or `"MAX"`.
+    + fn zunionstore(to: String, keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) uint !Error {
+        return this.zset_store_op("ZUNIONSTORE", to, keys, weights, aggregate) !>
+    }
+    /// Computes the intersection of `keys`, stores it in `to`, and returns the resulting cardinality.
+    ///
+    /// Optional `weights` multiply each input set's scores; `aggregate` may be `"SUM"`, `"MIN"`,
+    /// or `"MAX"`.
+    + fn zinterstore(to: String, keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) uint !Error {
+        return this.zset_store_op("ZINTERSTORE", to, keys, weights, aggregate) !>
+    }
+
+    fn zset_store_op(command: String, to: String, keys: Array[String], weights: Array[float], aggregate: String) uint !Error {
+        if keys.length == 0 : return 0
+        let args = Array[String]{ command, to, keys.length }
+        args.append_many(keys)
+        if weights.length > 0 {
+            args.append("WEIGHTS")
+            each weights as w : args.append(w.to_shortest_string())
+        }
+        if aggregate.length > 0 {
+            args.append("AGGREGATE")
+            args.append(aggregate)
+        }
+        return (this.run(args) !>).to_uint()
     }
 }
 

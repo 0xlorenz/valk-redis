@@ -26,17 +26,37 @@ trait SetCommands {
     + fn sismember(key: String, member: String) bool !Error {
         return (this.run(.{ "SISMEMBER", key, member }) !>).to_int() > 0
     }
+    /// Returns whether each of `members` is in the set, in the same order. Needs Redis 6.2 or newer.
+    + fn smismember(key: String, members: Array[String]) Array[bool] !Error {
+        if members.length == 0 : return .{}
+        let args = Array[String]{ "SMISMEMBER", key }
+        args.append_many(members)
+        let reply = this.run(args) !>
+        let out = Array[bool].new(members.length)
+        each reply.to_array() as item {
+            out.append(item.to_bool())
+        }
+        return out
+    }
     /// Returns every member of a set, in no particular order.
     + fn smembers(key: String) Array[String] !Error {
-        return (this.run(.{ "SMEMBERS", key }) !>).to_strings()
+        return this.fast_smembers(key) !>
     }
     /// Returns how many members a set has.
     + fn scard(key: String) uint !Error {
-        return (this.run(.{ "SCARD", key }) !>).to_uint()
+        let v = this.fast_int_key("SCARD", key) !>
+        return v > 0 ? v.to(uint) : 0
     }
     /// Takes a random member off a set, or null when it is empty.
     + fn spop(key: String) ?String !Error {
         return (this.run(.{ "SPOP", key }) !>).to_string_or_null()
+    }
+    /// Takes up to `count` random members off a set.
+    + fn spop_many(key: String, count: uint) Array[String] !Error {
+        if count == 0 : return .{}
+        let reply = this.run(.{ "SPOP", key, count }) !>
+        if reply.is_null() : return .{}
+        return reply.to_strings()
     }
     /// Returns a random member without removing it, or null when the set is empty.
     + fn srandmember(key: String) ?String !Error {
@@ -53,26 +73,32 @@ trait SetCommands {
     }
     /// Returns the members that every one of `keys` holds.
     + fn sinter(keys: Array[String]) Array[String] !Error {
+        if keys.length == 0 : return .{}
         return (this.set_operation("SINTER", keys) !>).to_strings()
     }
     /// Returns the members of all of `keys` together.
     + fn sunion(keys: Array[String]) Array[String] !Error {
+        if keys.length == 0 : return .{}
         return (this.set_operation("SUNION", keys) !>).to_strings()
     }
     /// Returns the members of the first key that the other keys do not hold.
     + fn sdiff(keys: Array[String]) Array[String] !Error {
+        if keys.length == 0 : return .{}
         return (this.set_operation("SDIFF", keys) !>).to_strings()
     }
     /// Stores the members that every one of `keys` holds in `to` and returns how many there are.
     + fn sinterstore(to: String, keys: Array[String]) uint !Error {
+        if keys.length == 0 : return 0
         return (this.set_operation("SINTERSTORE", keys, to) !>).to_uint()
     }
     /// Stores the members of all of `keys` in `to` and returns how many there are.
     + fn sunionstore(to: String, keys: Array[String]) uint !Error {
+        if keys.length == 0 : return 0
         return (this.set_operation("SUNIONSTORE", keys, to) !>).to_uint()
     }
     /// Stores the difference of `keys` in `to` and returns how many members there are.
     + fn sdiffstore(to: String, keys: Array[String]) uint !Error {
+        if keys.length == 0 : return 0
         return (this.set_operation("SDIFFSTORE", keys, to) !>).to_uint()
     }
 

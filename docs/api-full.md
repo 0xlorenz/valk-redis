@@ -53,13 +53,18 @@ integers that do not fit, and `verbatim` for text with a format hint in `code`.
 + fn connect_with(config: Config) Connection !Error
 // Returns the cluster hash slot of a key: CRC16 of the key modulo 16384.
 + fn key_slot(key: String) uint
-// Returns the replicas of the primary, as `host:port`, for reads that may be a moment behind.
+// Zero-copy variant of `key_slot` operating directly on a byte slice.
++ fn key_slot_bytes(key: local &[u8]) uint
+// Returns the replicas of the primary, as `host:port` (or `[ipv6]:port`), for reads that may be a moment behind.
 + fn sentinel_replicas(config: SentinelConfig) Array[String] !Error
 ```
 
 ### config_from_url
 
 Reads a `redis://`, `rediss://` or `unix://` URL as a `Config`, for a pool or a changed setting.
+
+Supported query parameters on all schemes: `db`, `username`, `password`, `protocol` (2 or 3),
+`client_name`, `read_timeout_ms`, and `write_timeout_ms`.
 
 ### connect
 
@@ -137,13 +142,47 @@ Returns the cluster hash slot of a key: CRC16 of the key modulo 16384.
 When the key holds a `{...}` with something in between, only that part is hashed, so
 `{user:1}:name` and `{user:1}:mail` share a slot and can be used in one command.
 
+### key_slot_bytes
+
+Zero-copy variant of `key_slot` operating directly on a byte slice.
+
 ### sentinel_replicas
 
-Returns the replicas of the primary, as `host:port`, for reads that may be a moment behind.
+Returns the replicas of the primary, as `host:port` (or `[ipv6]:port`), for reads that may be
+a moment behind.
 
 The first sentinel that answers is the one that is believed.
 
 ## Classes for 'main'
+
+```js
+// The result of `xautoclaim`: the cursor for the next scan, the claimed entries, and any IDs that were deleted from the stream and removed from the PEL.
++ class AutoClaimResult {
+    // Entry IDs that no longer existed in the stream and were dropped from the PEL (Redis 7.0+).
+    + deleted_ids: Array[String]
+    // Entries claimed for the consumer (with empty `fields` when `just_id` was true).
+    + entries: Array[StreamEntry]
+    // Cursor ID to pass as `start` in the next `xautoclaim` call (`"0-0"` when done).
+    + next_id: String
+}
+```
+
+### AutoClaimResult
+
+The result of `xautoclaim`: the cursor for the next scan, the claimed entries, and any IDs
+that were deleted from the stream and removed from the PEL.
+
+#### deleted_ids
+
+Entry IDs that no longer existed in the stream and were dropped from the PEL (Redis 7.0+).
+
+#### entries
+
+Entries claimed for the consumer (with empty `fields` when `just_id` was true).
+
+#### next_id
+
+Cursor ID to pass as `start` in the next `xautoclaim` call (`"0-0"` when done).
 
 ```js
 // A `Connection` or a `Cluster`: something that runs commands.
@@ -171,6 +210,8 @@ Runs one command and returns its reply; an error reply throws `server`.
 
     // Appends to a key and returns the new length.
     + fn append(key: String, value: String) uint !Error
+    // Blocking variant of `lmove`. Waits up to `timeout_seconds` (0 waits forever) for an element to become available in `source`. Needs Redis 6.2 or newer.
+    + fn blmove(source: String, destination: String, from_left: bool (true), to_left: bool (true), timeout_seconds: float (0)) ?String !Error
     // Waits for a value at the head of a list and takes it off.
     + fn blpop(key: String, timeout_seconds: uint (0)) ?String !Error
     // Waits for a value at the head of any of `keys`, in the order given.
@@ -179,7 +220,7 @@ Runs one command and returns its reply; an error reply throws `server`.
     + fn brpop(key: String, timeout_seconds: uint (0)) ?String !Error
     // Waits for a value at the tail of any of `keys`, in the order given.
     + fn brpop_many(keys: Array[String], timeout_seconds: uint (0)) ?Array[String] !Error
-    // Closes the idle connections to every node. Connections that are handed out close when they come back.
+    // Closes the pools to every node. Connections that are handed out close when they come back.
     + fn close() void
     // Takes a connection to the primary of `key` out of its pool, for what needs one connection for several commands: a transaction, a blocking command or a subscription. Give it back with `put`.
     + fn connection_for(key: String) Connection !Error
@@ -202,17 +243,25 @@ Runs one command and returns its reply; an error reply throws `server`.
     // Returns how many of `keys` exist. A key present several times counts each time.
     + fn exists_many(keys: Array[String]) uint !Error
     // Gives a key a lifetime in seconds and returns whether it was set.
-    + fn expire(key: String, seconds: uint) bool !Error
+    + fn expire(key: String, seconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
     // Makes a key expire at a Unix time in seconds.
-    + fn expire_at(key: String, unix_seconds: uint) bool !Error
+    + fn expire_at(key: String, unix_seconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
     // Removes every key from every primary; a cluster has one database, so this is `flushdb`.
     + fn flushall() void !Error
     // Removes every key from every primary.
     + fn flushdb() void !Error
     // Returns the value of a key, or null when it does not exist.
     + fn get(key: String) ?String !Error
+    // Zero-copy `GET` taking a byte slice key, routed by `key_slot_bytes(key)`.
+    + fn get_bytes(key: local &[u8]) ?ByteBuffer !Error
+    // Buffer-reusing `GET` routed to the cluster slot of `key`.
+    + fn get_into(key: local &[u8], out: ByteBuffer) bool !Error
+    // Streams the value of `key` directly from the owning cluster node into `out` in O(64KB) memory. Follows `MOVED` / `ASK` redirects before writing any bytes to `out`.
+    + fn get_stream(key: local &[u8], out: Writer) ?uint !Error
     // Returns a key and deletes it. Needs Redis 6.2 or newer.
     + fn getdel(key: String) ?String !Error
+    // Returns the value of a key and optionally updates or removes its expiration.
+    + fn getex(key: String, expire_seconds: uint (0), expire_ms: uint (0), expire_at_seconds: uint (0), expire_at_ms: uint (0), persist: bool (false)) ?String !Error
     // Sets a key and returns what it held before.
     + fn getset(key: String, value: String) ?String !Error
     // Removes one field of a hash and returns whether it existed.
@@ -237,6 +286,8 @@ Runs one command and returns its reply; an error reply throws `server`.
     + fn hmget(key: String, fields: Array[String]) Array[?String] !Error
     // Reads one page of a hash, as fields with their values.
     + fn hscan(key: String, cursor: uint (0), pattern: String (""), count: uint (0)) (uint, Map[String]) !Error
+    // Walks every field and value of a hash, a page at a time.
+    + fn hscan_iter(key: String, pattern: String (""), count: uint (0)) HashScanIterator
     // Sets one field of a hash and returns whether the field is new.
     + fn hset(key: String, field: String, value: String) bool !Error
     // Sets several fields of a hash and returns how many of them are new.
@@ -257,8 +308,12 @@ Runs one command and returns its reply; an error reply throws `server`.
     + fn lindex(key: String, index: int) ?String !Error
     // Returns how many values a list holds.
     + fn llen(key: String) uint !Error
+    // Atomically pops an element from `source` (`LEFT` when `from_left`, `RIGHT` otherwise) and pushes it to `destination` (`LEFT` when `to_left`, `RIGHT` otherwise).
+    + fn lmove(source: String, destination: String, from_left: bool (true), to_left: bool (true)) ?String !Error
     // Takes the first value off a list, or null when it is empty.
     + fn lpop(key: String) ?String !Error
+    // Takes up to `count` values off the head of a list. Needs Redis 6.2 or newer.
+    + fn lpop_many(key: String, count: uint) Array[String] !Error
     // Adds a value at the head of a list and returns its new length.
     + fn lpush(key: String, value: String) uint !Error
     // Adds several values at the head of a list, the last one ending up first.
@@ -275,10 +330,14 @@ Runs one command and returns its reply; an error reply throws `server`.
     + fn mget(keys: Array[String]) Array[?String] !Error
     // Sets several keys at once.
     + fn mset(values: Map[String]) void !Error
+    // Sets several keys at once only if none of them exist, returning whether they were written.
+    + fn msetnx(values: Map[String]) bool !Error
     // Removes the lifetime of a key, so that it stays until it is deleted.
     + fn persist(key: String) bool !Error
     // Gives a key a lifetime in milliseconds and returns whether it was set.
-    + fn pexpire(key: String, milliseconds: uint) bool !Error
+    + fn pexpire(key: String, milliseconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
+    // Makes a key expire at a Unix time in milliseconds.
+    + fn pexpire_at(key: String, unix_ms: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
     // Sends `PING` to every primary and returns whether all of them answered.
     + fn ping() bool
     // Starts a pipeline: commands are sent per node in one go.
@@ -301,6 +360,8 @@ Runs one command and returns its reply; an error reply throws `server`.
     + fn rename_nx(key: String, to: String) bool !Error
     // Takes the last value off a list, or null when it is empty.
     + fn rpop(key: String) ?String !Error
+    // Takes up to `count` values off the tail of a list. Needs Redis 6.2 or newer.
+    + fn rpop_many(key: String, count: uint) Array[String] !Error
     // Takes the last value off one list and puts it at the head of another.
     + fn rpoplpush(key: String, to: String) ?String !Error
     // Adds a value at the tail of a list and returns its new length.
@@ -329,6 +390,8 @@ Runs one command and returns its reply; an error reply throws `server`.
     + fn sdiffstore(to: String, keys: Array[String]) uint !Error
     // Sets the value of a key and returns whether it was written.
     + fn set(key: String, value: String, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error
+    // Zero-copy `SET` taking byte slices directly, routed by `key_slot_bytes(key)`.
+    + fn set_bytes(key: local &[u8], value: local &[u8], expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error
     // Sets a key with a lifetime in seconds.
     + fn setex(key: String, value: String, seconds: uint) void !Error
     // Sets a key only when it does not exist yet, and returns whether it was written.
@@ -341,10 +404,16 @@ Runs one command and returns its reply; an error reply throws `server`.
     + fn sismember(key: String, member: String) bool !Error
     // Returns every member of a set, in no particular order.
     + fn smembers(key: String) Array[String] !Error
+    // Returns whether each of `members` is in the set, in the same order. Needs Redis 6.2 or newer.
+    + fn smismember(key: String, members: Array[String]) Array[bool] !Error
     // Moves a member from one set to another and returns whether it was there.
     + fn smove(key: String, to: String, member: String) bool !Error
     // Takes a random member off a set, or null when it is empty.
     + fn spop(key: String) ?String !Error
+    // Takes up to `count` random members off a set.
+    + fn spop_many(key: String, count: uint) Array[String] !Error
+    // Publishes a message to a sharded channel and returns how many subscribers received it.
+    + fn spublish(channel: String, message: String) uint !Error
     // Returns a random member without removing it, or null when the set is empty.
     + fn srandmember(key: String) ?String !Error
     // Returns `count` random members without removing them. A negative `count` may return the same member several times.
@@ -367,22 +436,34 @@ Runs one command and returns its reply; an error reply throws `server`.
     + fn ttl(key: String) int !Error
     // Returns the type of a key: `string`, `list`, `set`, `zset`, `hash`, `stream`, or `none` when it does not exist.
     + fn type_of(key: String) String !Error
+    // Removes a key asynchronously in the background and returns whether it existed.
+    + fn unlink(key: String) bool !Error
+    // Removes several keys asynchronously in the background and returns how many existed.
+    + fn unlink_many(keys: Array[String]) uint !Error
     // Acknowledges entries, so that the group stops counting them as pending.
     + fn xack(key: String, group: String, ids: Array[String]) uint !Error
     // Adds an entry to a stream and returns its id.
     + fn xadd(key: String, fields: Map[String], id: String ("*"), maxlen: uint (0), approximate: bool (true)) String !Error
+    // Scans the PEL starting at `start` and transfers ownership of entries idle for at least `min_idle_ms` to `consumer`. Needs Redis 6.2 or newer.
+    + fn xautoclaim(key: String, group: String, consumer: String, min_idle_ms: uint, start: String ("0-0"), count: uint (0), just_id: bool (false)) AutoClaimResult !Error
     // Takes pending entries over for another consumer, when the one that holds them has not acknowledged them for `min_idle_ms`.
     + fn xclaim(key: String, group: String, consumer: String, min_idle_ms: uint, ids: Array[String]) Array[StreamEntry] !Error
     // Removes an entry and returns whether it was there.
     + fn xdel(key: String, id: String) bool !Error
+    // Removes several entries from a stream and returns how many existed.
+    + fn xdel_many(key: String, ids: Array[String]) uint !Error
     // Creates a consumer group on a stream.
     + fn xgroup_create(key: String, group: String, id: String ("$"), create_stream: bool (true)) bool !Error
+    // Removes a consumer from a consumer group and returns how many pending entries it held.
+    + fn xgroup_delconsumer(key: String, group: String, consumer: String) uint !Error
     // Removes a consumer group and returns whether it was there.
     + fn xgroup_destroy(key: String, group: String) bool !Error
     // Returns how many entries a stream holds.
     + fn xlen(key: String) uint !Error
     // Returns what a group still owes: how many entries are pending, and who holds them.
     + fn xpending(key: String, group: String) PendingSummary !Error
+    // Returns detailed pending entries in `[start, end]` for a consumer group, up to `count`.
+    + fn xpending_range(key: String, group: String, start: String ("-"), end: String ("+"), count: uint (10), consumer: String (""), min_idle_ms: uint (0)) Array[PendingEntry] !Error
     // Returns the entries between two ids, oldest first.
     + fn xrange(key: String, start: String ("-"), end: String ("+"), count: uint (0)) Array[StreamEntry] !Error
     // Reads entries added after the ids given, from one or more streams.
@@ -392,7 +473,9 @@ Runs one command and returns its reply; an error reply throws `server`.
     // Returns the entries between two ids, newest first. `start` is the higher id here.
     + fn xrevrange(key: String, start: String ("+"), end: String ("-"), count: uint (0)) Array[StreamEntry] !Error
     // Trims a stream to `maxlen` entries and returns how many were removed.
-    + fn xtrim(key: String, maxlen: uint, approximate: bool (true)) uint !Error
+    + fn xtrim(key: String, maxlen: uint, approximate: bool (true), limit: uint (0)) uint !Error
+    // Trims entries with IDs lower than `min_id` and returns how many were removed.
+    + fn xtrim_minid(key: String, min_id: String, approximate: bool (true), limit: uint (0)) uint !Error
     // Adds a member to a sorted set, or changes its score, and returns whether it is new.
     + fn zadd(key: String, score: float, member: String) bool !Error
     // Adds several members with their scores and returns how many are new.
@@ -403,16 +486,24 @@ Runs one command and returns its reply; an error reply throws `server`.
     + fn zcount(key: String, min: String ("-inf"), max: String ("+inf")) uint !Error
     // Adds `amount` to the score of a member and returns its new score.
     + fn zincr_by(key: String, amount: float, member: String) float !Error
+    // Computes the intersection of `keys`, stores it in `to`, and returns the resulting cardinality.
+    + fn zinterstore(to: String, keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) uint !Error
+    // Returns the scores of several members; a missing member becomes null. Needs Redis 6.2 or newer.
+    + fn zmscore(key: String, members: Array[String]) Array[?float] !Error
     // Takes the member with the highest score off the set, or null when it is empty.
     + fn zpopmax(key: String) ?ScoredMember !Error
+    // Takes up to `count` members with the highest scores off the set.
+    + fn zpopmax_many(key: String, count: uint) Array[ScoredMember] !Error
     // Takes the member with the lowest score off the set, or null when it is empty.
     + fn zpopmin(key: String) ?ScoredMember !Error
+    // Takes up to `count` members with the lowest scores off the set.
+    + fn zpopmin_many(key: String, count: uint) Array[ScoredMember] !Error
     // Returns the members between two positions, lowest score first.
     + fn zrange(key: String, start: int (0), stop: int (-1), reverse: bool (false)) Array[String] !Error
-    // Returns the members with a score between `min` and `max`, lowest score first.
-    + fn zrange_by_score(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0)) Array[String] !Error
+    // Returns the members with a score between `min` and `max`.
+    + fn zrange_by_score(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0), reverse: bool (false)) Array[String] !Error
     // The same as `zrange_by_score`, with the score of every member.
-    + fn zrange_by_score_with_scores(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0)) Array[ScoredMember] !Error
+    + fn zrange_by_score_with_scores(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0), reverse: bool (false)) Array[ScoredMember] !Error
     // The same as `zrange`, with the score of every member.
     + fn zrange_with_scores(key: String, start: int (0), stop: int (-1), reverse: bool (false)) Array[ScoredMember] !Error
     // Returns the position of a member, counted from the lowest score, or null when it is not in the set.
@@ -429,8 +520,12 @@ Runs one command and returns its reply; an error reply throws `server`.
     + fn zrevrank(key: String, member: String) ?uint !Error
     // Reads one page of a sorted set, as members with their scores.
     + fn zscan(key: String, cursor: uint (0), pattern: String (""), count: uint (0)) (uint, Array[ScoredMember]) !Error
+    // Walks every member and score of a sorted set, a page at a time.
+    + fn zscan_iter(key: String, pattern: String (""), count: uint (0)) ZsetScanIterator
     // Returns the score of a member, or null when it is not in the set.
     + fn zscore(key: String, member: String) ?float !Error
+    // Computes the union of `keys`, stores it in `to`, and returns the resulting cardinality.
+    + fn zunionstore(to: String, keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) uint !Error
 }
 ```
 
@@ -466,6 +561,11 @@ How many times the slot map was read from the cluster.
 
 Appends to a key and returns the new length.
 
+#### blmove
+
+Blocking variant of `lmove`. Waits up to `timeout_seconds` (0 waits forever) for an
+element to become available in `source`. Needs Redis 6.2 or newer.
+
 #### blpop
 
 Waits for a value at the head of a list and takes it off.
@@ -489,8 +589,7 @@ Waits for a value at the tail of any of `keys`, in the order given.
 
 #### close
 
-Closes the idle connections to every node. Connections that are handed out close when
-they come back.
+Closes the pools to every node. Connections that are handed out close when they come back.
 
 #### connection_for
 
@@ -555,9 +654,13 @@ Returns how many of `keys` exist. A key present several times counts each time.
 
 Gives a key a lifetime in seconds and returns whether it was set.
 
+Optional `nx`/`xx`/`gt`/`lt` condition flags need Redis 7.0 or newer.
+
 #### expire_at
 
 Makes a key expire at a Unix time in seconds.
+
+Optional `nx`/`xx`/`gt`/`lt` condition flags need Redis 7.0 or newer.
 
 #### flushall
 
@@ -571,9 +674,28 @@ Removes every key from every primary.
 
 Returns the value of a key, or null when it does not exist.
 
+#### get_bytes
+
+Zero-copy `GET` taking a byte slice key, routed by `key_slot_bytes(key)`.
+
+#### get_into
+
+Buffer-reusing `GET` routed to the cluster slot of `key`.
+
+#### get_stream
+
+Streams the value of `key` directly from the owning cluster node into `out` in O(64KB)
+memory. Follows `MOVED` / `ASK` redirects before writing any bytes to `out`.
+
 #### getdel
 
 Returns a key and deletes it. Needs Redis 6.2 or newer.
+
+#### getex
+
+Returns the value of a key and optionally updates or removes its expiration.
+
+Needs Redis 6.2 or newer.
 
 #### getset
 
@@ -623,6 +745,10 @@ Returns the values of several fields; a field that does not exist becomes null.
 
 Reads one page of a hash, as fields with their values.
 
+#### hscan_iter
+
+Walks every field and value of a hash, a page at a time.
+
 #### hset
 
 Sets one field of a hash and returns whether the field is new.
@@ -665,9 +791,20 @@ Returns the value at an offset of a list, or null when the offset lies outside i
 
 Returns how many values a list holds.
 
+#### lmove
+
+Atomically pops an element from `source` (`LEFT` when `from_left`, `RIGHT` otherwise)
+and pushes it to `destination` (`LEFT` when `to_left`, `RIGHT` otherwise).
+
+Needs Redis 6.2 or newer. Returns null when `source` is empty.
+
 #### lpop
 
 Takes the first value off a list, or null when it is empty.
+
+#### lpop_many
+
+Takes up to `count` values off the head of a list. Needs Redis 6.2 or newer.
 
 #### lpush
 
@@ -705,6 +842,10 @@ Returns the values of several keys at once; a key that does not exist becomes nu
 
 Sets several keys at once.
 
+#### msetnx
+
+Sets several keys at once only if none of them exist, returning whether they were written.
+
 #### persist
 
 Removes the lifetime of a key, so that it stays until it is deleted.
@@ -712,6 +853,14 @@ Removes the lifetime of a key, so that it stays until it is deleted.
 #### pexpire
 
 Gives a key a lifetime in milliseconds and returns whether it was set.
+
+Optional `nx`/`xx`/`gt`/`lt` condition flags need Redis 7.0 or newer.
+
+#### pexpire_at
+
+Makes a key expire at a Unix time in milliseconds.
+
+Optional `nx`/`xx`/`gt`/`lt` condition flags need Redis 7.0 or newer.
 
 #### ping
 
@@ -763,6 +912,10 @@ Renames a key when the new name is free, and returns whether it was renamed.
 #### rpop
 
 Takes the last value off a list, or null when it is empty.
+
+#### rpop_many
+
+Takes up to `count` values off the tail of a list. Needs Redis 6.2 or newer.
 
 #### rpoplpush
 
@@ -828,6 +981,10 @@ Sets the value of a key and returns whether it was written.
 new key and `if_exists` only an existing one, so that either can return false.
 `keep_ttl` keeps the lifetime the key already had.
 
+#### set_bytes
+
+Zero-copy `SET` taking byte slices directly, routed by `key_slot_bytes(key)`.
+
 #### setex
 
 Sets a key with a lifetime in seconds.
@@ -852,6 +1009,10 @@ Returns whether a set holds a member.
 
 Returns every member of a set, in no particular order.
 
+#### smismember
+
+Returns whether each of `members` is in the set, in the same order. Needs Redis 6.2 or newer.
+
 #### smove
 
 Moves a member from one set to another and returns whether it was there.
@@ -859,6 +1020,16 @@ Moves a member from one set to another and returns whether it was there.
 #### spop
 
 Takes a random member off a set, or null when it is empty.
+
+#### spop_many
+
+Takes up to `count` random members off a set.
+
+#### spublish
+
+Publishes a message to a sharded channel and returns how many subscribers received it.
+
+Needs Redis 7.0 or newer. On a cluster, the command is routed to the slot of `channel`.
 
 #### srandmember
 
@@ -907,6 +1078,14 @@ does not exist.
 Returns the type of a key: `string`, `list`, `set`, `zset`, `hash`, `stream`, or `none`
 when it does not exist.
 
+#### unlink
+
+Removes a key asynchronously in the background and returns whether it existed.
+
+#### unlink_many
+
+Removes several keys asynchronously in the background and returns how many existed.
+
 #### xack
 
 Acknowledges entries, so that the group stops counting them as pending.
@@ -920,6 +1099,11 @@ id of your own. `maxlen` above 0 trims the stream to roughly that many entries, 
 how a stream is kept from growing without end; `approximate` false trims it exactly, at
 a price.
 
+#### xautoclaim
+
+Scans the PEL starting at `start` and transfers ownership of entries idle for at least
+`min_idle_ms` to `consumer`. Needs Redis 6.2 or newer.
+
 #### xclaim
 
 Takes pending entries over for another consumer, when the one that holds them has not
@@ -931,6 +1115,10 @@ This is how the work of a consumer that died is picked up again.
 
 Removes an entry and returns whether it was there.
 
+#### xdel_many
+
+Removes several entries from a stream and returns how many existed.
+
 #### xgroup_create
 
 Creates a consumer group on a stream.
@@ -938,6 +1126,10 @@ Creates a consumer group on a stream.
 `id` is where the group starts reading: `$` for entries added from now on, `0` for the
 whole stream. `create_stream` creates the stream when it does not exist yet. Returns
 false when the group was already there.
+
+#### xgroup_delconsumer
+
+Removes a consumer from a consumer group and returns how many pending entries it held.
 
 #### xgroup_destroy
 
@@ -950,6 +1142,12 @@ Returns how many entries a stream holds.
 #### xpending
 
 Returns what a group still owes: how many entries are pending, and who holds them.
+
+#### xpending_range
+
+Returns detailed pending entries in `[start, end]` for a consumer group, up to `count`.
+
+Optionally filter to one `consumer` or entries idle for at least `min_idle_ms` (Redis 6.2+).
 
 #### xrange
 
@@ -965,7 +1163,7 @@ Reads entries added after the ids given, from one or more streams.
 `streams` maps every stream to the last id that was read from it; `$` means everything
 added from now on, which only makes sense together with `block_ms`. `block_ms` above 0
 waits that long for an entry, and 0 in `block_ms` with `block` true waits forever.
-Returns an empty array when nothing arrived.
+Returns an empty array when nothing arrived or `streams` is empty.
 
 ```valk
 let last = "$"
@@ -987,7 +1185,7 @@ Reads entries for one consumer of a group.
 `streams` maps every stream to `>` for entries no other consumer has been given, or to
 an id to re-read what this consumer already holds and has not acknowledged. Every entry
 handed out stays pending until `xack`, so that an entry whose consumer died can be
-claimed by another with `xclaim`.
+claimed by another with `xclaim` or `xautoclaim`.
 
 #### xrevrange
 
@@ -996,6 +1194,15 @@ Returns the entries between two ids, newest first. `start` is the higher id here
 #### xtrim
 
 Trims a stream to `maxlen` entries and returns how many were removed.
+
+`limit` caps the maximum number of entries evicted in a single call when `approximate` is
+true (Redis 6.2+).
+
+#### xtrim_minid
+
+Trims entries with IDs lower than `min_id` and returns how many were removed.
+
+Needs Redis 6.2 or newer.
 
 #### zadd
 
@@ -1020,26 +1227,47 @@ The bounds are written as Redis writes them: a number, `-inf`, `+inf`, or a numb
 
 Adds `amount` to the score of a member and returns its new score.
 
+#### zinterstore
+
+Computes the intersection of `keys`, stores it in `to`, and returns the resulting cardinality.
+
+Optional `weights` multiply each input set's scores; `aggregate` may be `"SUM"`, `"MIN"`,
+or `"MAX"`.
+
+#### zmscore
+
+Returns the scores of several members; a missing member becomes null. Needs Redis 6.2 or newer.
+
 #### zpopmax
 
 Takes the member with the highest score off the set, or null when it is empty.
 
+#### zpopmax_many
+
+Takes up to `count` members with the highest scores off the set.
+
 #### zpopmin
 
 Takes the member with the lowest score off the set, or null when it is empty.
+
+#### zpopmin_many
+
+Takes up to `count` members with the lowest scores off the set.
 
 #### zrange
 
 Returns the members between two positions, lowest score first.
 
 Negative positions count from the end, so `zrange(key, 0, -1)` is every member.
+Setting `reverse: true` uses `ZRANGE ... REV`, which needs Redis 6.2 or newer.
 
 #### zrange_by_score
 
-Returns the members with a score between `min` and `max`, lowest score first.
+Returns the members with a score between `min` and `max`.
 
-The bounds are written as in `zcount`. `count` above 0 returns at most that many members,
-starting at `offset`.
+Lowest score first by default; set `reverse: true` for highest score first (`min` is
+still the lower bound and `max` the upper bound). `count` above 0 returns at most that
+many members, starting at `offset`.
 
 #### zrange_by_score_with_scores
 
@@ -1048,6 +1276,8 @@ The same as `zrange_by_score`, with the score of every member.
 #### zrange_with_scores
 
 The same as `zrange`, with the score of every member.
+
+Setting `reverse: true` uses `ZRANGE ... REV`, which needs Redis 6.2 or newer.
 
 #### zrank
 
@@ -1079,22 +1309,51 @@ Returns the position of a member, counted from the highest score.
 
 Reads one page of a sorted set, as members with their scores.
 
+#### zscan_iter
+
+Walks every member and score of a sorted set, a page at a time.
+
 #### zscore
 
 Returns the score of a member, or null when it is not in the set.
 
+#### zunionstore
+
+Computes the union of `keys`, stores it in `to`, and returns the resulting cardinality.
+
+Optional `weights` multiply each input set's scores; `aggregate` may be `"SUM"`, `"MIN"`,
+or `"MAX"`.
+
 ```js
 // Where to find a Redis Cluster, and how to talk to its nodes.
 + class ClusterConfig {
+    // Whether each node pool checks an idle connection with `PING` before handing it out.
+    + check_on_get: bool
+    // Client name sent with `CLIENT SETNAME` on each node connection, or "" to skip.
+    + client_name: String
+    // Maximum size of a single bulk string reply in bytes. 0 removes the limit.
+    + max_bulk_size: uint
     // The greatest number of connections to one node. 0 is no limit.
     + max_connections: uint
+    // Maximum nesting depth of a RESP reply. 0 uses the default (64).
+    + max_depth: uint
     // How many idle connections are kept per node.
     + max_idle: uint
+    // Maximum time an idle connection is kept per node, in milliseconds. 0 is no limit.
+    + max_idle_time_ms: uint
+    // Maximum number of items in a single RESP aggregate. 0 removes the limit.
+    + max_items: uint
+    // Maximum total lifetime of a connection per node, in milliseconds. 0 is no limit.
+    + max_lifetime_ms: uint
+    // Maximum length of a single RESP header/simple-string line in bytes. 0 removes the limit.
+    + max_line_length: uint
+    // Maximum number of queued out-of-band push messages per connection. 0 removes the limit.
+    + max_pushes: uint
     // How many `MOVED` and `ASK` redirects one command may follow.
     + max_redirects: uint
     // How many times a command is sent again after a lost connection, `TRYAGAIN` or `CLUSTERDOWN`.
     + max_retries: uint
-    // Some nodes of the cluster, as `host:port`. One that answers is enough: it tells where the others are.
+    // Some nodes of the cluster, as `host:port` (or `[ipv6]:port`). One that answers is enough: it tells where the others are.
     + nodes: Array[String]
     // The password, or "" for a cluster without one.
     + password: String
@@ -1102,6 +1361,8 @@ Returns the score of a member, or null when it is not in the set.
     + protocol: uint
     // Whether commands that only read go to the replicas of a slot, which may be a moment behind their primary.
     + read_from_replicas: bool
+    // Default socket read timeout after connecting, in milliseconds. 0 waits forever.
+    + read_timeout_ms: uint
     // The wait before the first retry in milliseconds; it doubles with every retry, up to a second.
     + retry_delay_ms: uint
     // How long connecting to a node may take, in milliseconds.
@@ -1110,6 +1371,10 @@ Returns the score of a member, or null when it is not in the set.
     + tls: ?TlsOptions
     // The ACL user name, or "" to log in with the password alone.
     + username: String
+    // How long a node pool waits for a connection when at `max_connections`, in milliseconds.
+    + wait_timeout_ms: uint
+    // Default socket write timeout after connecting, in milliseconds. 0 waits forever.
+    + write_timeout_ms: uint
 }
 ```
 
@@ -1119,13 +1384,49 @@ Where to find a Redis Cluster, and how to talk to its nodes.
 
 The login and TLS settings are the same for every node.
 
+#### check_on_get
+
+Whether each node pool checks an idle connection with `PING` before handing it out.
+
+#### client_name
+
+Client name sent with `CLIENT SETNAME` on each node connection, or "" to skip.
+
+#### max_bulk_size
+
+Maximum size of a single bulk string reply in bytes. 0 removes the limit.
+
 #### max_connections
 
 The greatest number of connections to one node. 0 is no limit.
 
+#### max_depth
+
+Maximum nesting depth of a RESP reply. 0 uses the default (64).
+
 #### max_idle
 
 How many idle connections are kept per node.
+
+#### max_idle_time_ms
+
+Maximum time an idle connection is kept per node, in milliseconds. 0 is no limit.
+
+#### max_items
+
+Maximum number of items in a single RESP aggregate. 0 removes the limit.
+
+#### max_lifetime_ms
+
+Maximum total lifetime of a connection per node, in milliseconds. 0 is no limit.
+
+#### max_line_length
+
+Maximum length of a single RESP header/simple-string line in bytes. 0 removes the limit.
+
+#### max_pushes
+
+Maximum number of queued out-of-band push messages per connection. 0 removes the limit.
 
 #### max_redirects
 
@@ -1138,8 +1439,8 @@ How many times a command is sent again after a lost connection, `TRYAGAIN` or
 
 #### nodes
 
-Some nodes of the cluster, as `host:port`. One that answers is enough: it tells where the
-others are.
+Some nodes of the cluster, as `host:port` (or `[ipv6]:port`). One that answers is enough:
+it tells where the others are.
 
 #### password
 
@@ -1153,6 +1454,10 @@ The protocol to speak: 2 or 3.
 
 Whether commands that only read go to the replicas of a slot, which may be a moment
 behind their primary.
+
+#### read_timeout_ms
+
+Default socket read timeout after connecting, in milliseconds. 0 waits forever.
 
 #### retry_delay_ms
 
@@ -1170,6 +1475,14 @@ TLS settings, or null for connections without TLS.
 #### username
 
 The ACL user name, or "" to log in with the password alone.
+
+#### wait_timeout_ms
+
+How long a node pool waits for a connection when at `max_connections`, in milliseconds.
+
+#### write_timeout_ms
+
+Default socket write timeout after connecting, in milliseconds. 0 waits forever.
 
 ```js
 // Commands for a cluster, sent in one go per node.
@@ -1221,17 +1534,31 @@ A command that failed is an `error` value in the result rather than a thrown err
 ```js
 // Everything needed to open a connection.
 + class Config {
+    // Client name sent with `CLIENT SETNAME` during connection setup, or "" to skip.
+    + client_name: String
     // The database to select, 0 being the default one.
     + db: uint
     // Host name or address of the server, or a Unix domain socket path starting with `/`.
     + host: String
+    // Maximum size of a single bulk string reply in bytes. 0 removes the limit.
+    + max_bulk_size: uint
+    // Maximum nesting depth of a RESP reply before it is refused. 0 uses the default (64).
+    + max_depth: uint
+    // Maximum number of items in a single RESP array, set, map, or push. 0 removes the limit.
+    + max_items: uint
+    // Maximum length of a single RESP header/simple-string line in bytes. 0 removes the limit.
+    + max_line_length: uint
+    // Maximum number of queued out-of-band push messages kept before dropping the oldest. 0 removes the limit.
+    + max_pushes: uint
     // The password, or "" for a server without one.
     + password: String
     // Port of the server.
     + port: u32
     // The protocol to speak: 2 or 3.
     + protocol: uint
-    // How long connecting may take, in milliseconds.
+    // Default socket read timeout after connecting, in milliseconds. 0 waits forever.
+    + read_timeout_ms: uint
+    // How long connecting and the initial handshake may take, in milliseconds.
     + timeout_ms: uint
     // TLS settings, or null for a connection without TLS.
     + tls: ?TlsOptions
@@ -1239,6 +1566,8 @@ A command that failed is an `error` value in the result rather than a thrown err
     + unix_socket: String
     // The ACL user name, or "" to log in with the password alone.
     + username: String
+    // Default socket write timeout after connecting, in milliseconds. 0 waits forever.
+    + write_timeout_ms: uint
 }
 ```
 
@@ -1249,6 +1578,10 @@ Everything needed to open a connection.
 `connect` builds one of these; `connect_with` and `Pool` take one, so that a pool can open
 further connections later. It holds the password for that reason, so keep it out of logs.
 
+#### client_name
+
+Client name sent with `CLIENT SETNAME` during connection setup, or "" to skip.
+
 #### db
 
 The database to select, 0 being the default one.
@@ -1256,6 +1589,26 @@ The database to select, 0 being the default one.
 #### host
 
 Host name or address of the server, or a Unix domain socket path starting with `/`.
+
+#### max_bulk_size
+
+Maximum size of a single bulk string reply in bytes. 0 removes the limit.
+
+#### max_depth
+
+Maximum nesting depth of a RESP reply before it is refused. 0 uses the default (64).
+
+#### max_items
+
+Maximum number of items in a single RESP array, set, map, or push. 0 removes the limit.
+
+#### max_line_length
+
+Maximum length of a single RESP header/simple-string line in bytes. 0 removes the limit.
+
+#### max_pushes
+
+Maximum number of queued out-of-band push messages kept before dropping the oldest. 0 removes the limit.
 
 #### password
 
@@ -1269,9 +1622,13 @@ Port of the server.
 
 The protocol to speak: 2 or 3.
 
+#### read_timeout_ms
+
+Default socket read timeout after connecting, in milliseconds. 0 waits forever.
+
 #### timeout_ms
 
-How long connecting may take, in milliseconds.
+How long connecting and the initial handshake may take, in milliseconds.
 
 #### tls
 
@@ -1285,30 +1642,40 @@ Path to a Unix domain socket, or "" to connect over TCP using `host` and `port`.
 
 The ACL user name, or "" to log in with the password alone.
 
+#### write_timeout_ms
+
+Default socket write timeout after connecting, in milliseconds. 0 waits forever.
+
 ```js
 // A connection to one server.
 + class Connection is Client {
     // Whether `close` was called, or the server closed the connection.
-    ~ closed: bool
+    ~+ closed: bool
     // The settings this connection was opened with.
     + config: Config
     // The database this connection selected.
     ~ db: uint
     // Prints every command and reply when true.
     + debug: bool
+    // Whether a `MULTI` transaction is currently open on this connection.
+    ~+ in_transaction: bool
     // The protocol version in use: 2 or 3.
     ~ protocol: uint
     // Whether the server refused a write with `READONLY`: it is a replica now, as a primary becomes one after a failover. A pool made with `Pool.from_sentinel` drops it.
-    ~ saw_readonly: bool
+    ~+ saw_readonly: bool
     // Server properties reported by `HELLO`, such as `version` and `role`. Empty on RESP2.
     ~ server_info: Map[String]
-    // How many channels and patterns this connection is subscribed to.
+    // How many channels, patterns, and sharded channels this connection is subscribed to.
     ~+ subscriptions: uint
+    // Whether the connection stream may be out of sync after a timeout, protocol error, or partial write.
+    ~+ tainted: bool
     // Whether the connection runs over TLS.
     ~ tls_active: bool
 
     // Appends to a key and returns the new length.
     + fn append(key: String, value: String) uint !Error
+    // Blocking variant of `lmove`. Waits up to `timeout_seconds` (0 waits forever) for an element to become available in `source`. Needs Redis 6.2 or newer.
+    + fn blmove(source: String, destination: String, from_left: bool (true), to_left: bool (true), timeout_seconds: float (0)) ?String !Error
     // Waits for a value at the head of a list and takes it off.
     + fn blpop(key: String, timeout_seconds: uint (0)) ?String !Error
     // Waits for a value at the head of any of `keys`, in the order given.
@@ -1346,17 +1713,27 @@ The ACL user name, or "" to log in with the password alone.
     // Returns how many of `keys` exist. A key present several times counts each time.
     + fn exists_many(keys: Array[String]) uint !Error
     // Gives a key a lifetime in seconds and returns whether it was set.
-    + fn expire(key: String, seconds: uint) bool !Error
+    + fn expire(key: String, seconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
     // Makes a key expire at a Unix time in seconds.
-    + fn expire_at(key: String, unix_seconds: uint) bool !Error
+    + fn expire_at(key: String, unix_seconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
     // Removes every key of every database.
     + fn flushall() void !Error
     // Removes every key of the selected database.
     + fn flushdb() void !Error
     // Returns the value of a key, or null when it does not exist.
     + fn get(key: String) ?String !Error
+    // Zero-copy `GET` taking a byte slice key and returning the reply bytes in a `ByteBuffer` without allocating an intermediate `Value`. Returns null when the key does not exist.
+    + fn get_bytes(key: local &[u8]) ?ByteBuffer !Error
+    // Fixed-buffer `GET`: reads the value of `key` directly into `out` with zero heap allocations.
+    + fn get_in(key: local &[u8], out: local mut &[u8]) ?uint !Error
+    // Buffer-reusing `GET`: appends the value of `key` directly into `out` without allocating an intermediate `Value` or `String`.
+    + fn get_into(key: local &[u8], out: ByteBuffer) bool !Error
+    // Streams the value of `key` directly from the socket into `out` in O(64KB) constant memory, without buffering the entire payload in RAM.
+    + fn get_stream(key: local &[u8], out: Writer) ?uint !Error
     // Returns a key and deletes it. Needs Redis 6.2 or newer.
     + fn getdel(key: String) ?String !Error
+    // Returns the value of a key and optionally updates or removes its expiration.
+    + fn getex(key: String, expire_seconds: uint (0), expire_ms: uint (0), expire_at_seconds: uint (0), expire_at_ms: uint (0), persist: bool (false)) ?String !Error
     // Sets a key and returns what it held before.
     + fn getset(key: String, value: String) ?String !Error
     // Removes one field of a hash and returns whether it existed.
@@ -1381,6 +1758,8 @@ The ACL user name, or "" to log in with the password alone.
     + fn hmget(key: String, fields: Array[String]) Array[?String] !Error
     // Reads one page of a hash, as fields with their values.
     + fn hscan(key: String, cursor: uint (0), pattern: String (""), count: uint (0)) (uint, Map[String]) !Error
+    // Walks every field and value of a hash, a page at a time.
+    + fn hscan_iter(key: String, pattern: String (""), count: uint (0)) HashScanIterator
     // Sets one field of a hash and returns whether the field is new.
     + fn hset(key: String, field: String, value: String) bool !Error
     // Sets several fields of a hash and returns how many of them are new.
@@ -1403,8 +1782,12 @@ The ACL user name, or "" to log in with the password alone.
     + fn lindex(key: String, index: int) ?String !Error
     // Returns how many values a list holds.
     + fn llen(key: String) uint !Error
+    // Atomically pops an element from `source` (`LEFT` when `from_left`, `RIGHT` otherwise) and pushes it to `destination` (`LEFT` when `to_left`, `RIGHT` otherwise).
+    + fn lmove(source: String, destination: String, from_left: bool (true), to_left: bool (true)) ?String !Error
     // Takes the first value off a list, or null when it is empty.
     + fn lpop(key: String) ?String !Error
+    // Takes up to `count` values off the head of a list. Needs Redis 6.2 or newer.
+    + fn lpop_many(key: String, count: uint) Array[String] !Error
     // Adds a value at the head of a list and returns its new length.
     + fn lpush(key: String, value: String) uint !Error
     // Adds several values at the head of a list, the last one ending up first.
@@ -1421,6 +1804,8 @@ The ACL user name, or "" to log in with the password alone.
     + fn mget(keys: Array[String]) Array[?String] !Error
     // Sets several keys at once.
     + fn mset(values: Map[String]) void !Error
+    // Sets several keys at once only if none of them exist, returning whether they were written.
+    + fn msetnx(values: Map[String]) bool !Error
     // Starts a transaction. Commands added with `queue` are kept by the server until `exec`.
     + fn multi() void !Error
     // Waits for the next message on the channels this connection is subscribed to.
@@ -1428,7 +1813,9 @@ The ACL user name, or "" to log in with the password alone.
     // Removes the lifetime of a key, so that it stays until it is deleted.
     + fn persist(key: String) bool !Error
     // Gives a key a lifetime in milliseconds and returns whether it was set.
-    + fn pexpire(key: String, milliseconds: uint) bool !Error
+    + fn pexpire(key: String, milliseconds: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
+    // Makes a key expire at a Unix time in milliseconds.
+    + fn pexpire_at(key: String, unix_ms: uint, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) bool !Error
     // Sends `PING` and returns whether the server answered.
     + fn ping() bool
     // Starts a pipeline on this connection.
@@ -1451,6 +1838,8 @@ The ACL user name, or "" to log in with the password alone.
     + fn rename_nx(key: String, to: String) bool !Error
     // Takes the last value off a list, or null when it is empty.
     + fn rpop(key: String) ?String !Error
+    // Takes up to `count` values off the tail of a list. Needs Redis 6.2 or newer.
+    + fn rpop_many(key: String, count: uint) Array[String] !Error
     // Takes the last value off one list and puts it at the head of another.
     + fn rpoplpush(key: String, to: String) ?String !Error
     // Adds a value at the tail of a list and returns its new length.
@@ -1459,6 +1848,10 @@ The ACL user name, or "" to log in with the password alone.
     + fn rpush_many(key: String, values: Array[String]) uint !Error
     // Runs one command and returns its reply, for commands this package has no method for.
     + fn run(args: Array[String]) Value !Error
+    // Runs a command given as byte slices, avoiding `Array[String]` and `String` allocations for arguments. An error reply throws `server`.
+    + fn run_bytes(args: local &[local &[u8]]) Value !Error
+    // The same as `run_bytes`, but an error reply is returned as a `Value` of type `error` instead of thrown.
+    + fn run_bytes_raw(args: local &[local &[u8]]) Value !Error
     // The same as `run`, but an error reply is returned as a `Value` of type `error` instead of thrown.
     + fn run_raw(args: Array[String]) Value !Error
     // Adds a member to a set and returns whether it is new.
@@ -1485,6 +1878,10 @@ The ACL user name, or "" to log in with the password alone.
     + fn server_version() String !Error
     // Sets the value of a key and returns whether it was written.
     + fn set(key: String, value: String, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error
+    // Zero-copy `SET` taking byte slices directly, avoiding argument allocations and intermediate `Value` parsing.
+    + fn set_bytes(key: local &[u8], value: local &[u8], expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error
+    // Streams exactly `length` bytes from `reader` directly to the server as the value of `key` in O(64KB) constant memory.
+    + fn set_stream(key: local &[u8], reader: Reader, length: uint, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error
     // Sets the socket read and write timeouts in milliseconds; 0 waits forever (the default).
     + fn set_timeouts(read_timeout_ms: uint, write_timeout_ms: uint) void
     // Sets a key with a lifetime in seconds.
@@ -1499,10 +1896,16 @@ The ACL user name, or "" to log in with the password alone.
     + fn sismember(key: String, member: String) bool !Error
     // Returns every member of a set, in no particular order.
     + fn smembers(key: String) Array[String] !Error
+    // Returns whether each of `members` is in the set, in the same order. Needs Redis 6.2 or newer.
+    + fn smismember(key: String, members: Array[String]) Array[bool] !Error
     // Moves a member from one set to another and returns whether it was there.
     + fn smove(key: String, to: String, member: String) bool !Error
     // Takes a random member off a set, or null when it is empty.
     + fn spop(key: String) ?String !Error
+    // Takes up to `count` random members off a set.
+    + fn spop_many(key: String, count: uint) Array[String] !Error
+    // Publishes a message to a sharded channel and returns how many subscribers received it.
+    + fn spublish(channel: String, message: String) uint !Error
     // Returns a random member without removing it, or null when the set is empty.
     + fn srandmember(key: String) ?String !Error
     // Returns `count` random members without removing them. A negative `count` may return the same member several times.
@@ -1515,6 +1918,8 @@ The ACL user name, or "" to log in with the password alone.
     + fn sscan(key: String, cursor: uint (0), pattern: String (""), count: uint (0)) (uint, Array[String]) !Error
     // Walks every member of a set, a page at a time.
     + fn sscan_iter(key: String, pattern: String (""), count: uint (0)) ScanIterator
+    // Subscribes to sharded channels. Needs Redis 7.0 or newer.
+    + fn ssubscribe(channels: Array[String]) void !Error
     // Returns the length of the value of a key, or 0 when it does not exist.
     + fn strlen(key: String) uint !Error
     // Subscribes to channels. Read what arrives with `next_message`.
@@ -1523,12 +1928,18 @@ The ACL user name, or "" to log in with the password alone.
     + fn sunion(keys: Array[String]) Array[String] !Error
     // Stores the members of all of `keys` in `to` and returns how many there are.
     + fn sunionstore(to: String, keys: Array[String]) uint !Error
+    // Unsubscribes from sharded channels, or from every sharded channel when none are given. Needs Redis 7.0 or newer.
+    + fn sunsubscribe(channels: Array[String] (.{})) void !Error
     // Returns the Unix time of the server in seconds.
     + fn time() uint !Error
     // Returns the seconds a key still has to live, -1 when it has no lifetime and -2 when it does not exist.
     + fn ttl(key: String) int !Error
     // Returns the type of a key: `string`, `list`, `set`, `zset`, `hash`, `stream`, or `none` when it does not exist.
     + fn type_of(key: String) String !Error
+    // Removes a key asynchronously in the background and returns whether it existed.
+    + fn unlink(key: String) bool !Error
+    // Removes several keys asynchronously in the background and returns how many existed.
+    + fn unlink_many(keys: Array[String]) uint !Error
     // Unsubscribes from channels, or from every channel when none are given.
     + fn unsubscribe(channels: Array[String] (.{})) void !Error
     // Stops watching every watched key.
@@ -1539,18 +1950,26 @@ The ACL user name, or "" to log in with the password alone.
     + fn xack(key: String, group: String, ids: Array[String]) uint !Error
     // Adds an entry to a stream and returns its id.
     + fn xadd(key: String, fields: Map[String], id: String ("*"), maxlen: uint (0), approximate: bool (true)) String !Error
+    // Scans the PEL starting at `start` and transfers ownership of entries idle for at least `min_idle_ms` to `consumer`. Needs Redis 6.2 or newer.
+    + fn xautoclaim(key: String, group: String, consumer: String, min_idle_ms: uint, start: String ("0-0"), count: uint (0), just_id: bool (false)) AutoClaimResult !Error
     // Takes pending entries over for another consumer, when the one that holds them has not acknowledged them for `min_idle_ms`.
     + fn xclaim(key: String, group: String, consumer: String, min_idle_ms: uint, ids: Array[String]) Array[StreamEntry] !Error
     // Removes an entry and returns whether it was there.
     + fn xdel(key: String, id: String) bool !Error
+    // Removes several entries from a stream and returns how many existed.
+    + fn xdel_many(key: String, ids: Array[String]) uint !Error
     // Creates a consumer group on a stream.
     + fn xgroup_create(key: String, group: String, id: String ("$"), create_stream: bool (true)) bool !Error
+    // Removes a consumer from a consumer group and returns how many pending entries it held.
+    + fn xgroup_delconsumer(key: String, group: String, consumer: String) uint !Error
     // Removes a consumer group and returns whether it was there.
     + fn xgroup_destroy(key: String, group: String) bool !Error
     // Returns how many entries a stream holds.
     + fn xlen(key: String) uint !Error
     // Returns what a group still owes: how many entries are pending, and who holds them.
     + fn xpending(key: String, group: String) PendingSummary !Error
+    // Returns detailed pending entries in `[start, end]` for a consumer group, up to `count`.
+    + fn xpending_range(key: String, group: String, start: String ("-"), end: String ("+"), count: uint (10), consumer: String (""), min_idle_ms: uint (0)) Array[PendingEntry] !Error
     // Returns the entries between two ids, oldest first.
     + fn xrange(key: String, start: String ("-"), end: String ("+"), count: uint (0)) Array[StreamEntry] !Error
     // Reads entries added after the ids given, from one or more streams.
@@ -1560,7 +1979,9 @@ The ACL user name, or "" to log in with the password alone.
     // Returns the entries between two ids, newest first. `start` is the higher id here.
     + fn xrevrange(key: String, start: String ("+"), end: String ("-"), count: uint (0)) Array[StreamEntry] !Error
     // Trims a stream to `maxlen` entries and returns how many were removed.
-    + fn xtrim(key: String, maxlen: uint, approximate: bool (true)) uint !Error
+    + fn xtrim(key: String, maxlen: uint, approximate: bool (true), limit: uint (0)) uint !Error
+    // Trims entries with IDs lower than `min_id` and returns how many were removed.
+    + fn xtrim_minid(key: String, min_id: String, approximate: bool (true), limit: uint (0)) uint !Error
     // Adds a member to a sorted set, or changes its score, and returns whether it is new.
     + fn zadd(key: String, score: float, member: String) bool !Error
     // Adds several members with their scores and returns how many are new.
@@ -1571,16 +1992,24 @@ The ACL user name, or "" to log in with the password alone.
     + fn zcount(key: String, min: String ("-inf"), max: String ("+inf")) uint !Error
     // Adds `amount` to the score of a member and returns its new score.
     + fn zincr_by(key: String, amount: float, member: String) float !Error
+    // Computes the intersection of `keys`, stores it in `to`, and returns the resulting cardinality.
+    + fn zinterstore(to: String, keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) uint !Error
+    // Returns the scores of several members; a missing member becomes null. Needs Redis 6.2 or newer.
+    + fn zmscore(key: String, members: Array[String]) Array[?float] !Error
     // Takes the member with the highest score off the set, or null when it is empty.
     + fn zpopmax(key: String) ?ScoredMember !Error
+    // Takes up to `count` members with the highest scores off the set.
+    + fn zpopmax_many(key: String, count: uint) Array[ScoredMember] !Error
     // Takes the member with the lowest score off the set, or null when it is empty.
     + fn zpopmin(key: String) ?ScoredMember !Error
+    // Takes up to `count` members with the lowest scores off the set.
+    + fn zpopmin_many(key: String, count: uint) Array[ScoredMember] !Error
     // Returns the members between two positions, lowest score first.
     + fn zrange(key: String, start: int (0), stop: int (-1), reverse: bool (false)) Array[String] !Error
-    // Returns the members with a score between `min` and `max`, lowest score first.
-    + fn zrange_by_score(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0)) Array[String] !Error
+    // Returns the members with a score between `min` and `max`.
+    + fn zrange_by_score(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0), reverse: bool (false)) Array[String] !Error
     // The same as `zrange_by_score`, with the score of every member.
-    + fn zrange_by_score_with_scores(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0)) Array[ScoredMember] !Error
+    + fn zrange_by_score_with_scores(key: String, min: String ("-inf"), max: String ("+inf"), offset: uint (0), count: uint (0), reverse: bool (false)) Array[ScoredMember] !Error
     // The same as `zrange`, with the score of every member.
     + fn zrange_with_scores(key: String, start: int (0), stop: int (-1), reverse: bool (false)) Array[ScoredMember] !Error
     // Returns the position of a member, counted from the lowest score, or null when it is not in the set.
@@ -1597,8 +2026,12 @@ The ACL user name, or "" to log in with the password alone.
     + fn zrevrank(key: String, member: String) ?uint !Error
     // Reads one page of a sorted set, as members with their scores.
     + fn zscan(key: String, cursor: uint (0), pattern: String (""), count: uint (0)) (uint, Array[ScoredMember]) !Error
+    // Walks every member and score of a sorted set, a page at a time.
+    + fn zscan_iter(key: String, pattern: String (""), count: uint (0)) ZsetScanIterator
     // Returns the score of a member, or null when it is not in the set.
     + fn zscore(key: String, member: String) ?float !Error
+    // Computes the union of `keys`, stores it in `to`, and returns the resulting cardinality.
+    + fn zunionstore(to: String, keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) uint !Error
 }
 ```
 
@@ -1625,6 +2058,10 @@ The database this connection selected.
 
 Prints every command and reply when true.
 
+#### in_transaction
+
+Whether a `MULTI` transaction is currently open on this connection.
+
 #### protocol
 
 The protocol version in use: 2 or 3.
@@ -1640,7 +2077,11 @@ Server properties reported by `HELLO`, such as `version` and `role`. Empty on RE
 
 #### subscriptions
 
-How many channels and patterns this connection is subscribed to.
+How many channels, patterns, and sharded channels this connection is subscribed to.
+
+#### tainted
+
+Whether the connection stream may be out of sync after a timeout, protocol error, or partial write.
 
 #### tls_active
 
@@ -1649,6 +2090,11 @@ Whether the connection runs over TLS.
 #### append
 
 Appends to a key and returns the new length.
+
+#### blmove
+
+Blocking variant of `lmove`. Waits up to `timeout_seconds` (0 waits forever) for an
+element to become available in `source`. Needs Redis 6.2 or newer.
 
 #### blpop
 
@@ -1740,9 +2186,13 @@ Returns how many of `keys` exist. A key present several times counts each time.
 
 Gives a key a lifetime in seconds and returns whether it was set.
 
+Optional `nx`/`xx`/`gt`/`lt` condition flags need Redis 7.0 or newer.
+
 #### expire_at
 
 Makes a key expire at a Unix time in seconds.
+
+Optional `nx`/`xx`/`gt`/`lt` condition flags need Redis 7.0 or newer.
 
 #### flushall
 
@@ -1756,9 +2206,43 @@ Removes every key of the selected database.
 
 Returns the value of a key, or null when it does not exist.
 
+#### get_bytes
+
+Zero-copy `GET` taking a byte slice key and returning the reply bytes in a `ByteBuffer`
+without allocating an intermediate `Value`. Returns null when the key does not exist.
+
+#### get_in
+
+Fixed-buffer `GET`: reads the value of `key` directly into `out` with zero heap
+allocations.
+
+Returns null when the key does not exist, or the number of bytes written to `out`.
+Throws `type` if the reply is larger than `out.length` or is not a string; the remaining
+reply bytes are drained so the connection stays synchronized.
+
+#### get_into
+
+Buffer-reusing `GET`: appends the value of `key` directly into `out` without allocating
+an intermediate `Value` or `String`.
+
+Returns true when the key existed and false when it was missing (leaving `out` untouched).
+
+#### get_stream
+
+Streams the value of `key` directly from the socket into `out` in O(64KB) constant memory,
+without buffering the entire payload in RAM.
+
+Returns null when the key does not exist, or the total number of bytes written to `out`.
+
 #### getdel
 
 Returns a key and deletes it. Needs Redis 6.2 or newer.
+
+#### getex
+
+Returns the value of a key and optionally updates or removes its expiration.
+
+Needs Redis 6.2 or newer.
 
 #### getset
 
@@ -1807,6 +2291,10 @@ Returns the values of several fields; a field that does not exist becomes null.
 #### hscan
 
 Reads one page of a hash, as fields with their values.
+
+#### hscan_iter
+
+Walks every field and value of a hash, a page at a time.
 
 #### hset
 
@@ -1857,9 +2345,20 @@ Returns the value at an offset of a list, or null when the offset lies outside i
 
 Returns how many values a list holds.
 
+#### lmove
+
+Atomically pops an element from `source` (`LEFT` when `from_left`, `RIGHT` otherwise)
+and pushes it to `destination` (`LEFT` when `to_left`, `RIGHT` otherwise).
+
+Needs Redis 6.2 or newer. Returns null when `source` is empty.
+
 #### lpop
 
 Takes the first value off a list, or null when it is empty.
+
+#### lpop_many
+
+Takes up to `count` values off the head of a list. Needs Redis 6.2 or newer.
 
 #### lpush
 
@@ -1897,6 +2396,10 @@ Returns the values of several keys at once; a key that does not exist becomes nu
 
 Sets several keys at once.
 
+#### msetnx
+
+Sets several keys at once only if none of them exist, returning whether they were written.
+
 #### multi
 
 Starts a transaction. Commands added with `queue` are kept by the server until `exec`.
@@ -1926,9 +2429,19 @@ Removes the lifetime of a key, so that it stays until it is deleted.
 
 Gives a key a lifetime in milliseconds and returns whether it was set.
 
+Optional `nx`/`xx`/`gt`/`lt` condition flags need Redis 7.0 or newer.
+
+#### pexpire_at
+
+Makes a key expire at a Unix time in milliseconds.
+
+Optional `nx`/`xx`/`gt`/`lt` condition flags need Redis 7.0 or newer.
+
 #### ping
 
 Sends `PING` and returns whether the server answered.
+
+Works both on normal connections and on subscribed RESP2/RESP3 connections.
 
 #### pipeline
 
@@ -1977,6 +2490,10 @@ Renames a key when the new name is free, and returns whether it was renamed.
 
 Takes the last value off a list, or null when it is empty.
 
+#### rpop_many
+
+Takes up to `count` values off the tail of a list. Needs Redis 6.2 or newer.
+
 #### rpoplpush
 
 Takes the last value off one list and puts it at the head of another.
@@ -2001,6 +2518,16 @@ con.run(.{ "SET", "visits", 1, "EX", 60 }) ! panic("%{E.message}")
 let visits = con.run(.{ "GET", "visits" }) ! panic("%{E.message}")
 println(visits.to_int())
 ```
+
+#### run_bytes
+
+Runs a command given as byte slices, avoiding `Array[String]` and `String` allocations
+for arguments. An error reply throws `server`.
+
+#### run_bytes_raw
+
+The same as `run_bytes`, but an error reply is returned as a `Value` of type `error`
+instead of thrown.
 
 #### run_raw
 
@@ -2076,12 +2603,26 @@ Sets the value of a key and returns whether it was written.
 new key and `if_exists` only an existing one, so that either can return false.
 `keep_ttl` keeps the lifetime the key already had.
 
+#### set_bytes
+
+Zero-copy `SET` taking byte slices directly, avoiding argument allocations and
+intermediate `Value` parsing.
+
+#### set_stream
+
+Streams exactly `length` bytes from `reader` directly to the server as the value of `key`
+in O(64KB) constant memory.
+
+If `reader` ends early or fails after bytes have been sent, the connection is marked
+tainted and closed so no partial RESP frame can corrupt subsequent commands.
+
 #### set_timeouts
 
 Sets the socket read and write timeouts in milliseconds; 0 waits forever (the default).
 
-A read that runs out of time throws `timeout` and leaves the reply where it was, so the
-connection has to be closed afterwards. Blocking commands take their own timeout instead.
+A read that runs out of time throws `timeout` and marks the connection `tainted`, so it
+must be closed (and a `Pool` will close it on `put`). Blocking commands take their own
+timeout instead.
 
 #### setex
 
@@ -2107,6 +2648,10 @@ Returns whether a set holds a member.
 
 Returns every member of a set, in no particular order.
 
+#### smismember
+
+Returns whether each of `members` is in the set, in the same order. Needs Redis 6.2 or newer.
+
 #### smove
 
 Moves a member from one set to another and returns whether it was there.
@@ -2114,6 +2659,16 @@ Moves a member from one set to another and returns whether it was there.
 #### spop
 
 Takes a random member off a set, or null when it is empty.
+
+#### spop_many
+
+Takes up to `count` random members off a set.
+
+#### spublish
+
+Publishes a message to a sharded channel and returns how many subscribers received it.
+
+Needs Redis 7.0 or newer. On a cluster, the command is routed to the slot of `channel`.
 
 #### srandmember
 
@@ -2140,6 +2695,10 @@ Reads one page of a set.
 
 Walks every member of a set, a page at a time.
 
+#### ssubscribe
+
+Subscribes to sharded channels. Needs Redis 7.0 or newer.
+
 #### strlen
 
 Returns the length of the value of a key, or 0 when it does not exist.
@@ -2160,6 +2719,11 @@ Returns the members of all of `keys` together.
 
 Stores the members of all of `keys` in `to` and returns how many there are.
 
+#### sunsubscribe
+
+Unsubscribes from sharded channels, or from every sharded channel when none are given.
+Needs Redis 7.0 or newer.
+
 #### time
 
 Returns the Unix time of the server in seconds.
@@ -2173,6 +2737,14 @@ does not exist.
 
 Returns the type of a key: `string`, `list`, `set`, `zset`, `hash`, `stream`, or `none`
 when it does not exist.
+
+#### unlink
+
+Removes a key asynchronously in the background and returns whether it existed.
+
+#### unlink_many
+
+Removes several keys asynchronously in the background and returns how many existed.
 
 #### unsubscribe
 
@@ -2200,6 +2772,11 @@ id of your own. `maxlen` above 0 trims the stream to roughly that many entries, 
 how a stream is kept from growing without end; `approximate` false trims it exactly, at
 a price.
 
+#### xautoclaim
+
+Scans the PEL starting at `start` and transfers ownership of entries idle for at least
+`min_idle_ms` to `consumer`. Needs Redis 6.2 or newer.
+
 #### xclaim
 
 Takes pending entries over for another consumer, when the one that holds them has not
@@ -2211,6 +2788,10 @@ This is how the work of a consumer that died is picked up again.
 
 Removes an entry and returns whether it was there.
 
+#### xdel_many
+
+Removes several entries from a stream and returns how many existed.
+
 #### xgroup_create
 
 Creates a consumer group on a stream.
@@ -2218,6 +2799,10 @@ Creates a consumer group on a stream.
 `id` is where the group starts reading: `$` for entries added from now on, `0` for the
 whole stream. `create_stream` creates the stream when it does not exist yet. Returns
 false when the group was already there.
+
+#### xgroup_delconsumer
+
+Removes a consumer from a consumer group and returns how many pending entries it held.
 
 #### xgroup_destroy
 
@@ -2230,6 +2815,12 @@ Returns how many entries a stream holds.
 #### xpending
 
 Returns what a group still owes: how many entries are pending, and who holds them.
+
+#### xpending_range
+
+Returns detailed pending entries in `[start, end]` for a consumer group, up to `count`.
+
+Optionally filter to one `consumer` or entries idle for at least `min_idle_ms` (Redis 6.2+).
 
 #### xrange
 
@@ -2245,7 +2836,7 @@ Reads entries added after the ids given, from one or more streams.
 `streams` maps every stream to the last id that was read from it; `$` means everything
 added from now on, which only makes sense together with `block_ms`. `block_ms` above 0
 waits that long for an entry, and 0 in `block_ms` with `block` true waits forever.
-Returns an empty array when nothing arrived.
+Returns an empty array when nothing arrived or `streams` is empty.
 
 ```valk
 let last = "$"
@@ -2267,7 +2858,7 @@ Reads entries for one consumer of a group.
 `streams` maps every stream to `>` for entries no other consumer has been given, or to
 an id to re-read what this consumer already holds and has not acknowledged. Every entry
 handed out stays pending until `xack`, so that an entry whose consumer died can be
-claimed by another with `xclaim`.
+claimed by another with `xclaim` or `xautoclaim`.
 
 #### xrevrange
 
@@ -2276,6 +2867,15 @@ Returns the entries between two ids, newest first. `start` is the higher id here
 #### xtrim
 
 Trims a stream to `maxlen` entries and returns how many were removed.
+
+`limit` caps the maximum number of entries evicted in a single call when `approximate` is
+true (Redis 6.2+).
+
+#### xtrim_minid
+
+Trims entries with IDs lower than `min_id` and returns how many were removed.
+
+Needs Redis 6.2 or newer.
 
 #### zadd
 
@@ -2300,26 +2900,47 @@ The bounds are written as Redis writes them: a number, `-inf`, `+inf`, or a numb
 
 Adds `amount` to the score of a member and returns its new score.
 
+#### zinterstore
+
+Computes the intersection of `keys`, stores it in `to`, and returns the resulting cardinality.
+
+Optional `weights` multiply each input set's scores; `aggregate` may be `"SUM"`, `"MIN"`,
+or `"MAX"`.
+
+#### zmscore
+
+Returns the scores of several members; a missing member becomes null. Needs Redis 6.2 or newer.
+
 #### zpopmax
 
 Takes the member with the highest score off the set, or null when it is empty.
 
+#### zpopmax_many
+
+Takes up to `count` members with the highest scores off the set.
+
 #### zpopmin
 
 Takes the member with the lowest score off the set, or null when it is empty.
+
+#### zpopmin_many
+
+Takes up to `count` members with the lowest scores off the set.
 
 #### zrange
 
 Returns the members between two positions, lowest score first.
 
 Negative positions count from the end, so `zrange(key, 0, -1)` is every member.
+Setting `reverse: true` uses `ZRANGE ... REV`, which needs Redis 6.2 or newer.
 
 #### zrange_by_score
 
-Returns the members with a score between `min` and `max`, lowest score first.
+Returns the members with a score between `min` and `max`.
 
-The bounds are written as in `zcount`. `count` above 0 returns at most that many members,
-starting at `offset`.
+Lowest score first by default; set `reverse: true` for highest score first (`min` is
+still the lower bound and `max` the upper bound). `count` above 0 returns at most that
+many members, starting at `offset`.
 
 #### zrange_by_score_with_scores
 
@@ -2328,6 +2949,8 @@ The same as `zrange_by_score`, with the score of every member.
 #### zrange_with_scores
 
 The same as `zrange`, with the score of every member.
+
+Setting `reverse: true` uses `ZRANGE ... REV`, which needs Redis 6.2 or newer.
 
 #### zrank
 
@@ -2359,9 +2982,20 @@ Returns the position of a member, counted from the highest score.
 
 Reads one page of a sorted set, as members with their scores.
 
+#### zscan_iter
+
+Walks every member and score of a sorted set, a page at a time.
+
 #### zscore
 
 Returns the score of a member, or null when it is not in the set.
+
+#### zunionstore
+
+Computes the union of `keys`, stores it in `to`, and returns the resulting cardinality.
+
+Optional `weights` multiply each input set's scores; `aggregate` may be `"SUM"`, `"MIN"`,
+or `"MAX"`.
 
 ```js
 // Thrown by every operation of this package.
@@ -2402,6 +3036,50 @@ Thrown by every operation of this package.
 - `closed(message)`: the connection is closed.
 
 ```js
+// One field and value returned by `HashScanIterator`.
++ class HashField {
+    // The field name.
+    + field: String
+    // Its value.
+    + value: String
+}
+```
+
+### HashField
+
+One field and value returned by `HashScanIterator`.
+
+#### field
+
+The field name.
+
+#### value
+
+Its value.
+
+```js
+// Walks the fields and values of a hash, one page at a time.
++ class HashScanIterator {
+    // Collects all remaining fields into a `Map[String]`.
+    + fn all() Map[String] !Error
+    // Returns the next field and value, or null at the end.
+    + fn next() ?HashField !Error
+}
+```
+
+### HashScanIterator
+
+Walks the fields and values of a hash, one page at a time.
+
+#### all
+
+Collects all remaining fields into a `Map[String]`.
+
+#### next
+
+Returns the next field and value, or null at the end.
+
+```js
 // A message from a channel this connection is subscribed to.
 + class Message {
     // The channel the message was published to.
@@ -2435,6 +3113,40 @@ sharded channel.
 #### pattern
 
 The pattern that matched, for a `pmessage`, and "" otherwise.
+
+```js
+// One pending entry returned by `xpending_range`.
++ class PendingEntry {
+    // The consumer that currently holds the entry.
+    + consumer: String
+    // How many times this entry has been delivered.
+    + deliveries: uint
+    // The stream entry id.
+    + id: String
+    // Milliseconds elapsed since the entry was last delivered.
+    + idle_ms: uint
+}
+```
+
+### PendingEntry
+
+One pending entry returned by `xpending_range`.
+
+#### consumer
+
+The consumer that currently holds the entry.
+
+#### deliveries
+
+How many times this entry has been delivered.
+
+#### id
+
+The stream entry id.
+
+#### idle_ms
+
+Milliseconds elapsed since the entry was last delivered.
 
 ```js
 // What a consumer group still owes: how many entries are pending and who holds them.
@@ -2476,12 +3188,66 @@ The lowest pending id, or "" when nothing is pending.
     // How many commands are waiting to be sent.
     ~ count: uint
 
-    // Adds a command. Nothing is sent until `exec`.
+    // Adds a command. Nothing is sent until `exec` or `exec_discard`.
     + fn add(args: Array[String]) Pipeline
+    // Adds a command given as byte slices, avoiding `Array[String]` allocations.
+    + fn add_bytes(args: local &[local &[u8]]) Pipeline
     // Throws away the commands that were added but not sent.
     + fn clear() void
+    // Queues `DECR key`.
+    + fn decr(key: String) Pipeline
+    // Queues `DECRBY key amount`.
+    + fn decr_by(key: String, amount: int) Pipeline
+    // Queues `DEL key`.
+    + fn del(key: String) Pipeline
     // Sends every command added so far and returns their replies in order.
     + fn exec() Array[Value] !Error
+    // Sends every command added so far and drains all replies without allocating `Array[Value]` or `Value` objects.
+    + fn exec_discard() void !Error
+    // Queues `EXPIRE key seconds`.
+    + fn expire(key: String, seconds: uint) Pipeline
+    // Queues `GET key`.
+    + fn get(key: String) Pipeline
+    // Queues `HDEL key field`.
+    + fn hdel(key: String, field: String) Pipeline
+    // Queues `HGET key field`.
+    + fn hget(key: String, field: String) Pipeline
+    // Queues `HGETALL key`.
+    + fn hgetall(key: String) Pipeline
+    // Queues `HSET key field value`.
+    + fn hset(key: String, field: String, value: String) Pipeline
+    // Queues `INCR key`.
+    + fn incr(key: String) Pipeline
+    // Queues `INCRBY key amount`.
+    + fn incr_by(key: String, amount: int) Pipeline
+    // Queues `LPOP key`.
+    + fn lpop(key: String) Pipeline
+    // Queues `LPUSH key value`.
+    + fn lpush(key: String, value: String) Pipeline
+    // Queues `PEXPIRE key milliseconds`.
+    + fn pexpire(key: String, milliseconds: uint) Pipeline
+    // Queues `PING`.
+    + fn ping() Pipeline
+    // Queues `PUBLISH channel message`.
+    + fn publish(channel: String, message: String) Pipeline
+    // Queues `RPOP key`.
+    + fn rpop(key: String) Pipeline
+    // Queues `RPUSH key value`.
+    + fn rpush(key: String, value: String) Pipeline
+    // Queues `SADD key member`.
+    + fn sadd(key: String, member: String) Pipeline
+    // Queues `SET key value` with optional expiry and condition flags.
+    + fn set(key: String, value: String, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) Pipeline
+    // Queues `SET key value` from byte slices directly.
+    + fn set_bytes(key: local &[u8], value: local &[u8], expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) Pipeline
+    // Queues `SREM key member`.
+    + fn srem(key: String, member: String) Pipeline
+    // Queues `UNLINK key`.
+    + fn unlink(key: String) Pipeline
+    // Queues `ZADD key score member`.
+    + fn zadd(key: String, score: float, member: String) Pipeline
+    // Queues `ZREM key member`.
+    + fn zrem(key: String, member: String) Pipeline
 }
 ```
 
@@ -2495,8 +3261,7 @@ come back in the order the commands were added.
 
 ```valk
 let pipe = con.pipeline()
-pipe.add(.{ "SET", "a", 1 })
-pipe.add(.{ "INCR", "a" })
+pipe.set("a", "1").incr("a").get("a")
 let replies = pipe.exec() ! panic("%{E.message}")
 println(replies.get(1) !! .to_int()) // 2
 ```
@@ -2507,11 +3272,27 @@ How many commands are waiting to be sent.
 
 #### add
 
-Adds a command. Nothing is sent until `exec`.
+Adds a command. Nothing is sent until `exec` or `exec_discard`.
+
+#### add_bytes
+
+Adds a command given as byte slices, avoiding `Array[String]` allocations.
 
 #### clear
 
 Throws away the commands that were added but not sent.
+
+#### decr
+
+Queues `DECR key`.
+
+#### decr_by
+
+Queues `DECRBY key amount`.
+
+#### del
+
+Queues `DEL key`.
 
 #### exec
 
@@ -2520,11 +3301,110 @@ Sends every command added so far and returns their replies in order.
 A command that failed is an `error` value in the result rather than a thrown error, so
 that one failure does not hide the replies of the others.
 
+#### exec_discard
+
+Sends every command added so far and drains all replies without allocating `Array[Value]`
+or `Value` objects.
+
+Ideal for write-heavy batches where individual replies are not needed. Server error
+replies are discarded along with normal replies; transport, timeout, and protocol errors
+are thrown.
+
+#### expire
+
+Queues `EXPIRE key seconds`.
+
+#### get
+
+Queues `GET key`.
+
+#### hdel
+
+Queues `HDEL key field`.
+
+#### hget
+
+Queues `HGET key field`.
+
+#### hgetall
+
+Queues `HGETALL key`.
+
+#### hset
+
+Queues `HSET key field value`.
+
+#### incr
+
+Queues `INCR key`.
+
+#### incr_by
+
+Queues `INCRBY key amount`.
+
+#### lpop
+
+Queues `LPOP key`.
+
+#### lpush
+
+Queues `LPUSH key value`.
+
+#### pexpire
+
+Queues `PEXPIRE key milliseconds`.
+
+#### ping
+
+Queues `PING`.
+
+#### publish
+
+Queues `PUBLISH channel message`.
+
+#### rpop
+
+Queues `RPOP key`.
+
+#### rpush
+
+Queues `RPUSH key value`.
+
+#### sadd
+
+Queues `SADD key member`.
+
+#### set
+
+Queues `SET key value` with optional expiry and condition flags.
+
+#### set_bytes
+
+Queues `SET key value` from byte slices directly.
+
+#### srem
+
+Queues `SREM key member`.
+
+#### unlink
+
+Queues `UNLINK key`.
+
+#### zadd
+
+Queues `ZADD key score member`.
+
+#### zrem
+
+Queues `ZREM key member`.
+
 ```js
 // A set of connections that are opened once and handed out as they are needed.
 + class Pool {
     // Whether `get` checks an idle connection with a `PING` before handing it out, which costs a round trip and catches a connection the server closed in the meantime.
     + check_on_get: bool
+    // Whether `close` was called on this pool.
+    ~ closed: bool
     // The settings new connections are opened with.
     + config: Config
     // How many connections are handed out at this moment.
@@ -2533,6 +3413,10 @@ that one failure does not hide the replies of the others.
     + max_connections: uint
     // How many idle connections are kept. Connections given back beyond this are closed.
     + max_idle: uint
+    // Maximum time an idle connection is kept before being closed, in milliseconds. 0 is no limit.
+    + max_idle_time_ms: uint
+    // Maximum total lifetime of a connection before being closed, in milliseconds. 0 is no limit.
+    + max_lifetime_ms: uint
     // Where the sentinels are, for a pool made with `from_sentinel`; null for a fixed server.
     ~ sentinel: ?SentinelConfig
     // How many connections the pool has: idle plus handed out.
@@ -2540,6 +3424,8 @@ that one failure does not hide the replies of the others.
     // How long `get` waits for a connection to come back when the pool is at its limit, in milliseconds. It throws `timeout` after that; 0 waits forever.
     + wait_timeout_ms: uint
 
+    // Closes the pool: closes all idle connections, rejects future `get` calls with `closed`, wakes any waiting callers, and closes checked-out connections when they are returned.
+    + fn close() void
     // Closes every idle connection. Connections that are handed out are left alone and close when they are given back.
     + fn close_idle() void
     // Creates a pool whose connections go to the primary the sentinels name, and that follows a failover.
@@ -2550,6 +3436,8 @@ that one failure does not hide the replies of the others.
     + static fn new(config: Config, max_connections: uint (16), max_idle: uint (8)) Pool
     // Gives a connection back.
     + fn put(con: Connection) void
+    // Borrows a connection, runs `action`, and always returns the connection to the pool.
+    + fn with[T](action: fn(Connection)(T !Error)) T !Error
 }
 ```
 
@@ -2573,12 +3461,16 @@ fn handler(req: http.Request) http.Response {
 
 `get` hands out an idle connection or opens one, and `put` gives it back, so `put` belongs
 in a `defer` right after the `get`: a connection that is never given back keeps its place in
-the pool until the program ends.
+the pool until the program ends. `with` handles `get` and `put` automatically.
 
 #### check_on_get
 
 Whether `get` checks an idle connection with a `PING` before handing it out, which costs
 a round trip and catches a connection the server closed in the meantime.
+
+#### closed
+
+Whether `close` was called on this pool.
 
 #### config
 
@@ -2597,6 +3489,14 @@ together. 0 is no limit.
 
 How many idle connections are kept. Connections given back beyond this are closed.
 
+#### max_idle_time_ms
+
+Maximum time an idle connection is kept before being closed, in milliseconds. 0 is no limit.
+
+#### max_lifetime_ms
+
+Maximum total lifetime of a connection before being closed, in milliseconds. 0 is no limit.
+
 #### sentinel
 
 Where the sentinels are, for a pool made with `from_sentinel`; null for a fixed server.
@@ -2609,6 +3509,11 @@ How many connections the pool has: idle plus handed out.
 
 How long `get` waits for a connection to come back when the pool is at its limit, in
 milliseconds. It throws `timeout` after that; 0 waits forever.
+
+#### close
+
+Closes the pool: closes all idle connections, rejects future `get` calls with `closed`,
+wakes any waiting callers, and closes checked-out connections when they are returned.
 
 #### close_idle
 
@@ -2638,7 +3543,8 @@ global cache: redis.Pool (redis.Pool.from_sentinel(redis.SentinelConfig {
 Takes a connection out of the pool, opening one when none is idle.
 
 Waits when the pool is at `max_connections` and every connection is handed out, and
-throws `timeout` when none comes back in time. Give the connection back with `put`.
+throws `timeout` when none comes back in time. Throws `closed` after `close`. Give the
+connection back with `put`.
 
 #### new
 
@@ -2648,8 +3554,15 @@ Creates a pool. No connection is opened until the first `get`.
 
 Gives a connection back.
 
-A connection that is closed, still subscribed, or beyond `max_idle` is closed instead of
-kept, so that what comes out of `get` is always a connection ready for a command.
+A connection that is closed, tainted, in a transaction, has unsent bytes or unread
+pushes, changed its database, is still subscribed, exceeded `max_lifetime_ms`, or is
+beyond `max_idle` is closed instead of kept, so that what comes out of `get` is always
+a clean connection ready for a command. Calling `put` twice for the same checkout is a
+safe no-op.
+
+#### with
+
+Borrows a connection, runs `action`, and always returns the connection to the pool.
 
 ```js
 // Walks the keys of a database, or the members of a set, one page at a time.
@@ -2756,6 +3669,8 @@ Runs the script and returns its reply.
 + class SentinelConfig {
     // Whether the connection is checked with `ROLE` before it is handed back, so that a sentinel that named a replica is not mistaken for the primary.
     + check_role: bool
+    // Client name sent with `CLIENT SETNAME` on the primary connection, or "" to skip.
+    + client_name: String
     // The database to select on the primary.
     + db: uint
     // The name the sentinels watch the primary under.
@@ -2764,16 +3679,24 @@ Runs the script and returns its reply.
     + password: String
     // The protocol to speak with the primary: 2 or 3.
     + protocol: uint
+    // Default socket read timeout after connecting to the primary, in milliseconds. 0 waits forever.
+    + read_timeout_ms: uint
     // The password of the sentinels themselves, if they ask for one.
     + sentinel_password: String
-    // The sentinels, as `host:port`, tried in the order they are given.
+    // TLS settings for connecting to the sentinels, or null for plaintext.
+    + sentinel_tls: ?TlsOptions
+    // The ACL user of the sentinels themselves, or "" to log in with `sentinel_password` alone.
+    + sentinel_username: String
+    // The sentinels, as `host:port` (or `[ipv6]:port`), tried in the order they are given.
     + sentinels: Array[String]
-    // How long connecting to a sentinel or to the primary may take, in milliseconds.
+    // How long connecting to a sentinel or to the primary (and handshake/ROLE checks) may take, in milliseconds.
     + timeout_ms: uint
     // TLS for the primary, or null.
     + tls: ?TlsOptions
     // The ACL user of the primary, or "" to log in with the password alone.
     + username: String
+    // Default socket write timeout after connecting to the primary, in milliseconds. 0 waits forever.
+    + write_timeout_ms: uint
 }
 ```
 
@@ -2789,6 +3712,10 @@ rather than remembering an address that may be the wrong one by now.
 
 Whether the connection is checked with `ROLE` before it is handed back, so that a
 sentinel that named a replica is not mistaken for the primary.
+
+#### client_name
+
+Client name sent with `CLIENT SETNAME` on the primary connection, or "" to skip.
 
 #### db
 
@@ -2806,17 +3733,30 @@ The password of the primary, or "" when it has none.
 
 The protocol to speak with the primary: 2 or 3.
 
+#### read_timeout_ms
+
+Default socket read timeout after connecting to the primary, in milliseconds. 0 waits forever.
+
 #### sentinel_password
 
 The password of the sentinels themselves, if they ask for one.
 
+#### sentinel_tls
+
+TLS settings for connecting to the sentinels, or null for plaintext.
+
+#### sentinel_username
+
+The ACL user of the sentinels themselves, or "" to log in with `sentinel_password` alone.
+
 #### sentinels
 
-The sentinels, as `host:port`, tried in the order they are given.
+The sentinels, as `host:port` (or `[ipv6]:port`), tried in the order they are given.
 
 #### timeout_ms
 
-How long connecting to a sentinel or to the primary may take, in milliseconds.
+How long connecting to a sentinel or to the primary (and handshake/ROLE checks) may take,
+in milliseconds.
 
 #### tls
 
@@ -2825,6 +3765,10 @@ TLS for the primary, or null.
 #### username
 
 The ACL user of the primary, or "" to log in with the password alone.
+
+#### write_timeout_ms
+
+Default socket write timeout after connecting to the primary, in milliseconds. 0 waits forever.
 
 ```js
 // The entries one stream returned from `xread` or `xreadgroup`.
@@ -3120,3 +4064,25 @@ Returns every item as text, keeping null items as null. `MGET` uses this.
 #### to_uint
 
 Returns the value as an unsigned integer; negative numbers become 0.
+
+```js
+// Walks the members and scores of a sorted set, one page at a time.
++ class ZsetScanIterator {
+    // Collects all remaining members into an `Array[ScoredMember]`.
+    + fn all() Array[ScoredMember] !Error
+    // Returns the next member and score, or null at the end.
+    + fn next() ?ScoredMember !Error
+}
+```
+
+### ZsetScanIterator
+
+Walks the members and scores of a sorted set, one page at a time.
+
+#### all
+
+Collects all remaining members into an `Array[ScoredMember]`.
+
+#### next
+
+Returns the next member and score, or null at the end.

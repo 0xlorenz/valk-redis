@@ -4,8 +4,8 @@ use valk.time
 ///
 /// The login and TLS settings are the same for every node.
 + class ClusterConfig {
-    /// Some nodes of the cluster, as `host:port`. One that answers is enough: it tells where the
-    /// others are.
+    /// Some nodes of the cluster, as `host:port` (or `[ipv6]:port`). One that answers is enough:
+    /// it tells where the others are.
     + nodes: Array[String]
     /// The password, or "" for a cluster without one.
     + password: String ("")
@@ -13,6 +13,12 @@ use valk.time
     + username: String ("")
     /// How long connecting to a node may take, in milliseconds.
     + timeout_ms: uint (5000)
+    /// Default socket read timeout after connecting, in milliseconds. 0 waits forever.
+    + read_timeout_ms: uint (0)
+    /// Default socket write timeout after connecting, in milliseconds. 0 waits forever.
+    + write_timeout_ms: uint (0)
+    /// Client name sent with `CLIENT SETNAME` on each node connection, or "" to skip.
+    + client_name: String ("")
     /// The protocol to speak: 2 or 3.
     + protocol: uint (2)
     /// TLS settings, or null for connections without TLS.
@@ -24,6 +30,14 @@ use valk.time
     + max_connections: uint (16)
     /// How many idle connections are kept per node.
     + max_idle: uint (8)
+    /// How long a node pool waits for a connection when at `max_connections`, in milliseconds.
+    + wait_timeout_ms: uint (5000)
+    /// Whether each node pool checks an idle connection with `PING` before handing it out.
+    + check_on_get: bool (false)
+    /// Maximum time an idle connection is kept per node, in milliseconds. 0 is no limit.
+    + max_idle_time_ms: uint (0)
+    /// Maximum total lifetime of a connection per node, in milliseconds. 0 is no limit.
+    + max_lifetime_ms: uint (0)
     /// How many `MOVED` and `ASK` redirects one command may follow.
     + max_redirects: uint (16)
     /// How many times a command is sent again after a lost connection, `TRYAGAIN` or
@@ -32,6 +46,16 @@ use valk.time
     /// The wait before the first retry in milliseconds; it doubles with every retry, up to a
     /// second.
     + retry_delay_ms: uint (50)
+    /// Maximum nesting depth of a RESP reply. 0 uses the default (64).
+    + max_depth: uint (64)
+    /// Maximum size of a single bulk string reply in bytes. 0 removes the limit.
+    + max_bulk_size: uint (536870912)
+    /// Maximum length of a single RESP header/simple-string line in bytes. 0 removes the limit.
+    + max_line_length: uint (65536)
+    /// Maximum number of items in a single RESP aggregate. 0 removes the limit.
+    + max_items: uint (1048576)
+    /// Maximum number of queued out-of-band push messages per connection. 0 removes the limit.
+    + max_pushes: uint (4096)
 }
 
 class Node {
@@ -142,7 +166,10 @@ class Shard {
     // Runs a command on one node. ASKING goes first after an ASK redirect.
     fn send(node: Node, args: Array[String], asking: bool) Value !Error {
         let con = node.pool.get() !>
-        if asking : con.write_command(.{ "ASKING" })
+        if asking {
+            con.write_array_header(1)
+            con.write_bulk_str("ASKING")
+        }
         con.write_command(args)
         con.flush() ! {
             node.pool.put(con)
@@ -165,33 +192,62 @@ class Shard {
         return reply
     }
 
-    fn wait(retry: uint) {
-        let delay = this.config.retry_delay_ms << retry
-        if delay > 1000 : delay = 1000
-        time.sleep_ms(delay)
+    // Sends a command to a specific node, retrying on dropped idle connections or disconnects.
+    fn send_with_retry(node: Node, args: Array[String]) Value !Error {
+        let retries: uint = 0
+        while true {
+            let reply = this.send(node, args, false) ! {
+                if !(E is .connect) && !(E is .closed) : throw E
+                if retries >= this.config.max_retries : throw E
+                if retries > 0 : this.wait(retries - 1)
+                retries++
+                continue
+            }
+            return reply
+        }
     }
 
-    fn node(address: String) Node {
-        return this.nodes.get(address) ! {
-            let host, port = split_host_port(address)
+    fn wait(retry: uint) {
+        let delay = retry_delay(this.config.retry_delay_ms, retry)
+        if delay > 0 : time.sleep_ms(delay)
+    }
+
+    fn node(address: String, readonly: bool (false)) Node {
+        let host, port = split_host_port(address)
+        let canonical = join_host_port(host, port)
+        return this.nodes.get(canonical) ! {
+            let cfg = this.config
             let pool = Pool.new(Config {
                 host: host
                 port: port
-                password: this.config.password
-                username: this.config.username
-                timeout_ms: this.config.timeout_ms
-                protocol: this.config.protocol
-                tls: this.config.tls
-            }, this.config.max_connections, this.config.max_idle)
-            pool.readonly = this.config.read_from_replicas
-            let node = Node { address: address, pool: pool }
-            this.nodes.set(address, node)
+                password: cfg.password
+                username: cfg.username
+                timeout_ms: cfg.timeout_ms
+                read_timeout_ms: cfg.read_timeout_ms
+                write_timeout_ms: cfg.write_timeout_ms
+                client_name: cfg.client_name
+                protocol: cfg.protocol
+                tls: cfg.tls
+                max_depth: cfg.max_depth
+                max_bulk_size: cfg.max_bulk_size
+                max_line_length: cfg.max_line_length
+                max_items: cfg.max_items
+                max_pushes: cfg.max_pushes
+            }, cfg.max_connections, cfg.max_idle)
+            pool.wait_timeout_ms = cfg.wait_timeout_ms
+            pool.check_on_get = cfg.check_on_get
+            pool.max_idle_time_ms = cfg.max_idle_time_ms
+            pool.max_lifetime_ms = cfg.max_lifetime_ms
+            pool.readonly = readonly
+            let node = Node { address: canonical, pool: pool }
+            this.nodes.set(canonical, node)
             return node
         }
     }
 
     fn node_for_slot(slot: int, replica: bool) Node !Error {
         if this.shards.length == 0 : this.refresh() !>
+        if this.shards.length == 0 : throw_no_node()
         if slot < 0 {
             let shard = this.shards.get(this.next_primary++ % this.shards.length) ! throw_no_node()
             return shard.primary
@@ -200,6 +256,9 @@ class Shard {
         if index == 0 {
             this.refresh() !>
             index = this.slots.get(slot.to(uint)) !? 0
+        }
+        if index == 0 {
+            throw .cluster("No node of the cluster serves slot %{slot}", "CLUSTERDOWN")
         }
         let shard = this.shards.get(index - 1) ! {
             throw .cluster("No node of the cluster serves slot %{slot}", "CLUSTERDOWN")
@@ -222,6 +281,13 @@ class Shard {
         this.refresh() _
         let index = this.slots.get(slot) !? 0
         if index > 0 && (this.shards.get(index - 1) ! return).primary == node : return
+        // Re-check all shards after refresh so we never append a duplicate Shard for `node`
+        each this.shards as shard, i {
+            if shard.primary == node {
+                this.slots.set(slot, i + 1) _
+                return
+            }
+        }
         this.shards.append(Shard { primary: node })
         this.slots.set(slot, this.shards.length) _
     }
@@ -236,14 +302,15 @@ class Shard {
             candidates.append(shard.primary.address)
         }
         each this.config.nodes as address {
-            candidates.append(address, true)
+            let host, port = split_host_port(address)
+            candidates.append(join_host_port(host, port), true)
         }
         if candidates.length == 0 : throw .connect("No node of the cluster was given")
 
         let last_message = ""
         let answered = false
         each candidates as address {
-            let node = this.node(address)
+            let node = this.node(address, false)
             let reply = this.send(node, .{ "CLUSTER", "SLOTS" }, false) ! {
                 last_message = "%{address}: " + E.message
                 continue
@@ -278,13 +345,24 @@ class Shard {
             let primary = node_address(range.get(2) !? Value.null(), default_host)
             if primary.length == 0 : continue
             let index = by_primary.get(primary) !? <{
-                let shard = Shard { primary: this.node(primary) }
+                let primary_node = this.node(primary, false)
+                if primary_node.pool.readonly {
+                    primary_node.pool.readonly = false
+                    primary_node.pool.close_idle()
+                }
+                let shard = Shard { primary: primary_node }
                 used.set(primary, true)
                 let i: uint = 3
                 while i < range.count {
                     let replica = node_address(range.get(i) !? Value.null(), default_host)
                     if replica.length > 0 {
-                        shard.replicas.append(this.node(replica))
+                        let want_ro = this.config.read_from_replicas
+                        let replica_node = this.node(replica, want_ro)
+                        if replica_node.pool.readonly != want_ro {
+                            replica_node.pool.readonly = want_ro
+                            replica_node.pool.close_idle()
+                        }
+                        shard.replicas.append(replica_node)
                         used.set(replica, true)
                     }
                     i++
@@ -301,11 +379,11 @@ class Shard {
         }
         this.shards = shards
 
-        // Nodes that left the cluster: their pools close as their connections come back
+        // Nodes that left the cluster: their pools close immediately for idle and on return for in-use
         each this.nodes.keys() as address {
             if used.has(address) : continue
             let node = this.nodes.get(address) ! continue
-            node.pool.close_idle()
+            node.pool.close()
             this.nodes.remove(address)
         }
     }
@@ -358,7 +436,7 @@ class Shard {
         if this.shards.length == 0 : this.refresh() !>
         let out = Array[Value]{}
         each this.shards as shard {
-            let reply = this.send(shard.primary, args, false) !>
+            let reply = this.send_with_retry(shard.primary, args) !>
             if reply.type == TYPE.error : throw_reply_error(reply)
             out.append(reply)
         }
@@ -426,11 +504,10 @@ class Shard {
         return ClusterPipeline { cluster: this }
     }
 
-    /// Closes the idle connections to every node. Connections that are handed out close when
-    /// they come back.
+    /// Closes the pools to every node. Connections that are handed out close when they come back.
     + fn close() {
         each this.nodes.values() as node {
-            node.pool.close_idle()
+            node.pool.close()
         }
     }
 }
@@ -456,7 +533,7 @@ class NodeClient is Client {
     node: Node
 
     + fn run(args: Array[String]) Value !Error {
-        let reply = this.cluster.send(this.node, args, false) !>
+        let reply = this.cluster.send_with_retry(this.node, args) !>
         if reply.type == TYPE.error : throw_reply_error(reply)
         return reply
     }
@@ -587,6 +664,14 @@ fn error_value(message: String, code: String) Value {
     return Value { type: TYPE.error, string_value: message, code: code }
 }
 
+fn retry_delay(base_ms: uint, retry: uint) uint {
+    if base_ms == 0 : return 0
+    if base_ms >= 1000 : return 1000
+    let shift = retry > 16 ? 16 : retry
+    let delay = base_ms << shift
+    return delay > 1000 ? 1000 : delay
+}
+
 // MOVED 3999 127.0.0.1:6381; an address without a host means the host of the node that answered
 fn parse_redirect(text: String, from: String) (uint, String) {
     let parts = text.split(" ")
@@ -612,18 +697,45 @@ fn join_host_port(host: String, port: uint) String {
     return "%{host}:%{port}"
 }
 
-// host:port, also [::1]:port
+// host:port, [::1]:port, [::1], ::1, or bare host
 fn split_host_port(address: String) (String, u32) {
-    let colon = last_colon(address)
-    if colon == 0 : return (address, 6379)
-    let host = address.range(0, colon).trim("[").trim("]")
-    let port = (address.range(colon + 1, address.length - colon - 1).to_uint() !? 6379).to(u32)
+    return split_host_port_default(address, 6379)
+}
+
+fn split_host_port_default(address: String, default_port: u32) (String, u32) {
+    if address.length == 0 : return ("", default_port)
+    if address[0] == '[' {
+        let close = address.index_of_byte(']') !? 0
+        if close == 0 : return (address.trim("["), default_port)
+        let host = address.range(1, close - 1)
+        if close + 1 < address.length && address[close + 1] == ':' {
+            let port_str = address.range(close + 2, address.length - close - 2)
+            let port = (port_str.to_uint() !? default_port.to(uint)).to(u32)
+            return (host, port)
+        }
+        return (host, default_port)
+    }
+    let first = address.index_of_byte(':') !? address.length
+    if first == address.length : return (address, default_port)
+    let last = last_colon(address)
+    // Multiple colons without brackets means a bare IPv6 address without a port
+    if first != last : return (address, default_port)
+    let host = address.range(0, first)
+    let port_str = address.range(first + 1, address.length - first - 1)
+    let port = (port_str.to_uint() !? default_port.to(uint)).to(u32)
     return (host, port)
 }
 
 fn host_of(address: String) String {
-    let colon = last_colon(address)
-    return colon > 0 ? address.range(0, colon) : address
+    if address.length > 0 && address[0] == '[' {
+        let close = address.index_of_byte(']') !? 0
+        if close > 0 : return address.range(0, close + 1)
+        return address
+    }
+    let first = address.index_of_byte(':') !? address.length
+    let last = last_colon(address)
+    if first < address.length && first == last : return address.range(0, first)
+    return address
 }
 
 fn last_colon(text: String) uint {

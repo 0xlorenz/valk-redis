@@ -1,0 +1,399 @@
+use redis
+use valk.time
+use valk.io
+
+class ShortReader is io.Reader {
+    sent: bool (false)
+    + fn read(buf: local mut &[u8]) uint !io.IoError {
+        if this.sent : return 0
+        this.sent = true
+        if buf.length >= 4 {
+            buf[0] = 'a'
+            buf[1] = 'b'
+            buf[2] = 'c'
+            buf[3] = 'd'
+            return 4
+        }
+        return 0
+    }
+}
+
+test "High-performance byte-slice, buffer-reusing, and streaming APIs" {
+    let con = connect() ! { assert(false) return }
+    defer con.close()
+
+    // key_slot_bytes matches key_slot
+    assert(redis.key_slot_bytes("123456789") == 12739)
+    assert(redis.key_slot_bytes("{user1000}.following") == 3443)
+    assert(redis.key_slot_bytes("foo{}{bar}") == 8363)
+
+    // run_bytes / run_bytes_raw
+    let rb = con.run_bytes(.{ "SET", "perf:rb", "ok" }) ! { assert(false) return }
+    assert(rb.to_string() == "OK")
+    let raw_err = con.run_bytes_raw(.{ "NOSUCHCMD" }) ! { assert(false) return }
+    assert(raw_err.is_error())
+
+    // set_bytes / get_bytes
+    assert(con.set_bytes("perf:b", "hello\x00world", 60) !? false)
+    let got = con.get_bytes("perf:b") ! { assert(false) return }
+    assert(isset(got) && got == "hello\x00world")
+    assert(!isset(con.get_bytes("perf:missing") ! { assert(false) return }))
+
+    // get_into reusing a ByteBuffer across multiple calls
+    let reuse = ByteBuffer.new(64)
+    assert(con.get_into("perf:b", reuse) !? false)
+    assert(reuse == "hello\x00world")
+    reuse.clear()
+    assert(!(con.get_into("perf:missing", reuse) !? true))
+    assert(reuse.length == 0)
+
+    // get_in into fixed stack buffer
+    let fixed = [u8]{ 0 x 16 }
+    let n = con.get_in("perf:b", fixed) ! { assert(false) return }
+    assert(isset(n) && n == 11)
+    assert(fixed.view(0, 11).to_string() == "hello\x00world")
+    assert(!isset(con.get_in("perf:missing", fixed) ! { assert(false) return }))
+
+    // get_in with too-small buffer throws .type AND drains cleanly so connection stays usable
+    let tiny = [u8]{ 0 x 4 }
+    let too_small = false
+    con.get_in("perf:b", tiny) ! {
+        assert(E is .type)
+        too_small = true
+    }
+    assert(too_small)
+    assert(con.ping())
+
+    // set_stream and get_stream with a 200KB payload (multiple 64KB chunks)
+    let payload = ByteBuffer.new(200_000)
+    let i: uint = 0
+    while i < 200_000 {
+        payload.write_byte((i % 251).to(u8))
+        i++
+    }
+    let reader = payload.reader()
+    assert(con.set_stream("perf:stream", reader, payload.length, 60) !? false)
+    let streamed_out = ByteBuffer.new()
+    let streamed_len = con.get_stream("perf:stream", streamed_out) ! { assert(false) return }
+    assert(isset(streamed_len) && streamed_len == payload.length)
+    assert(streamed_out == payload.to_string())
+    assert(!isset(con.get_stream("perf:missing", streamed_out) ! { assert(false) return }))
+
+    // Pipeline typed helpers and exec_discard()
+    let pipe = con.pipeline()
+    pipe.set("perf:p1", "10")
+        .incr("perf:p1")
+        .incr_by("perf:p1", 5)
+        .decr("perf:p1")
+        .decr_by("perf:p1", 2)
+        .get("perf:p1")
+        .set_bytes("perf:p2", "val")
+        .add_bytes(.{ "GET", "perf:p2" })
+        .ping()
+    let replies = pipe.exec() ! { assert(false) return }
+    assert(replies.length == 9)
+    assert((replies.get(5) !? redis.Value.null()).to_int() == 13)
+    assert((replies.get(7) !? redis.Value.null()).to_string() == "val")
+    assert((replies.get(8) !? redis.Value.null()).to_string() == "PONG")
+
+    // exec_discard() drains replies without allocating Value arrays
+    let dpipe = con.pipeline()
+    dpipe.set("perf:d1", "a").set("perf:d2", "b").hset("perf:dh", "f", "v").lpush("perf:dl", "x").sadd("perf:ds", "m").zadd("perf:dz", 1.5, "m")
+    dpipe.exec_discard() ! { assert(false) return }
+    assert((con.get("perf:d1") !? null) == "a")
+    assert((con.hget("perf:dh", "f") !? null) == "v")
+    assert((con.lpop("perf:dl") !? null) == "x")
+
+    con.del_many(.{ "perf:rb", "perf:b", "perf:stream", "perf:p1", "perf:p2", "perf:d1", "perf:d2", "perf:dh", "perf:dl", "perf:ds", "perf:dz" }) ! { assert(false) return }
+
+    // set_stream with short reader fails cleanly and closes/taints the connection
+    let con2 = connect() ! { assert(false) return }
+    defer con2.close()
+    let short_failed = false
+    con2.set_stream("perf:short", ShortReader {}, 100) ! {
+        assert(E is .connect)
+        short_failed = true
+    }
+    assert(short_failed)
+    assert(con2.closed)
+    assert(con2.tainted)
+}
+
+test "Pub/sub mixed unsubscribe, RESP2 ping while subscribed, and sharded pub/sub" {
+    let listener = connect() ! { assert(false) return }
+    defer listener.close()
+    let publisher = connect() ! { assert(false) return }
+    defer publisher.close()
+
+    // Subscribe to both channels AND patterns
+    listener.subscribe(.{ "mix:c1", "mix:c2" }) ! { assert(false) return }
+    listener.psubscribe(.{ "mix:p.*" }) ! { assert(false) return }
+    assert(listener.subscriptions == 3)
+
+    // RESP2 ping while subscribed works even when a message is interleaved before PONG!
+    publisher.publish("mix:c1", "during-ping") ! { assert(false) return }
+    assert(listener.ping())
+    let msg = listener.next_message(2000) ! { assert(false) return }
+    assert(isset(msg) && msg.channel == "mix:c1" && msg.data == "during-ping")
+
+    // Unsubscribe from all channels ONLY: must NOT hang waiting for pattern confirmation!
+    listener.unsubscribe() ! { assert(false) return }
+    assert(listener.subscriptions == 1)
+
+    // Pattern subscription still works
+    publisher.publish("mix:p.ok", "pattern-still-alive") ! { assert(false) return }
+    let pmsg = listener.next_message(2000) ! { assert(false) return }
+    assert(isset(pmsg) && pmsg.kind == "pmessage" && pmsg.data == "pattern-still-alive")
+
+    listener.punsubscribe() ! { assert(false) return }
+    assert(listener.subscriptions == 0)
+
+    // Sharded pub/sub (Redis 7+)
+    listener.ssubscribe(.{ "shard:chan" }) ! { println(E.message) assert(false) return }
+    assert(listener.subscriptions == 1)
+    assert((publisher.spublish("shard:chan", "sharded-hello") !? 0) == 1)
+    let smsg = listener.next_message(2000) ! { assert(false) return }
+    assert(isset(smsg) && smsg.kind == "smessage" && smsg.channel == "shard:chan" && smsg.data == "sharded-hello")
+    listener.sunsubscribe() ! { assert(false) return }
+    assert(listener.subscriptions == 0)
+}
+
+test "Pool safety, dirty state eviction, client_name, with, and close" {
+    // Config.client_name sets CLIENT SETNAME during init
+    let named = redis.connect_with(redis.Config {
+        host: "127.0.0.1"
+        port: TEST_PORT
+        db: TEST_DB
+        client_name: "valk-redis-test-client"
+        read_timeout_ms: 5000
+        write_timeout_ms: 5000
+    }) ! { println(E.message) assert(false) return }
+    defer named.close()
+    assert((named.run(.{ "CLIENT", "GETNAME" }) !? redis.Value.null()).to_string() == "valk-redis-test-client")
+
+    // Pool rejects dirty connections (open MULTI, changed DB, abandoned Pipeline, double-put)
+    let pool = redis.Pool.new(test_config(), 4, 4)
+
+    // 1. Open MULTI transaction is discarded on put
+    let c1 = pool.get() ! { assert(false) return }
+    c1.multi() ! { assert(false) return }
+    assert(c1.in_transaction)
+    pool.put(c1)
+    assert(c1.closed)
+    assert(pool.size == 0)
+
+    // 2. Changed DB (SELECT) is discarded on put
+    let c2 = pool.get() ! { assert(false) return }
+    c2.select(8) ! { assert(false) return }
+    pool.put(c2)
+    assert(c2.closed)
+    assert(pool.size == 0)
+
+    // 3. Abandoned Pipeline bytes are NOT flushed on close and connection is discarded on put
+    let c3 = pool.get() ! { assert(false) return }
+    let pipe = c3.pipeline()
+    pipe.set("pool:abandoned_should_not_exist", "bad")
+    pool.put(c3)
+    assert(c3.closed)
+    assert(pool.size == 0)
+    // Verify the abandoned SET was never sent to Redis!
+    assert(!(named.exists("pool:abandoned_should_not_exist") !? true))
+
+    // 4. Double-put is a safe no-op
+    let c4 = pool.get() ! { assert(false) return }
+    assert(pool.size == 1 && pool.in_use == 1)
+    pool.put(c4)
+    pool.put(c4)
+    assert(pool.size == 1 && pool.in_use == 0)
+
+    // 5. Pool.with helper
+    let val = pool.with[String](fn(con: redis.Connection) String !redis.Error {
+        con.set("pool:with_key", "scoped") !>
+        return (con.get("pool:with_key") !>) ?? ""
+    }) ! { assert(false) return }
+    assert(val == "scoped")
+    assert(pool.in_use == 0)
+    named.del("pool:with_key") _
+
+    // 6. Idle timeout and max lifetime eviction
+    let exp_pool = redis.Pool.new(test_config(), 4, 4)
+    exp_pool.max_idle_time_ms = 40
+    let e1 = exp_pool.get() ! { assert(false) return }
+    exp_pool.put(e1)
+    assert(exp_pool.size == 1)
+    time.sleep_ms(60)
+    let e2 = exp_pool.get() ! { assert(false) return }
+    assert(e1.closed)
+    assert(!e2.closed)
+    exp_pool.put(e2)
+    exp_pool.close()
+
+    // 7. Pool.close() rejects future get() and closes returned connections
+    let held = pool.get() ! { assert(false) return }
+    pool.close()
+    assert(pool.closed)
+    let get_closed = false
+    pool.get() ! {
+        assert(E is .closed)
+        get_closed = true
+    }
+    assert(get_closed)
+    pool.put(held)
+    assert(held.closed)
+    assert(pool.size == 0)
+}
+
+test "New Redis commands across keys, lists, sets, zsets, streams, and scan iterators" {
+    let con = connect() ! { assert(false) return }
+    defer con.close()
+
+    // Keys/Strings: unlink, unlink_many, getex, pexpire_at, msetnx, expire NX/XX/GT/LT
+    con.del_many(.{ "cmd:k1", "cmd:k2", "cmd:k3", "cmd:ex" }) _
+    assert(con.msetnx(.{ "cmd:k1" => "v1", "cmd:k2" => "v2" }) !? false)
+    assert(!(con.msetnx(.{ "cmd:k2" => "v2b", "cmd:k3" => "v3" }) !? true))
+    assert(!(con.exists("cmd:k3") !? true))
+    assert(con.unlink("cmd:k1") !? false)
+    assert((con.unlink_many(.{ "cmd:k2", "cmd:missing" }) !? 0) == 1)
+
+    con.set("cmd:ex", "hello") ! { assert(false) return }
+    assert((con.getex("cmd:ex", 60) !? null) == "hello")
+    assert((con.ttl("cmd:ex") !? 0) > 0)
+    // EXPIRE NX fails because TTL already exists; XX succeeds
+    assert(!(con.expire("cmd:ex", 30, true) !? true))
+    assert(con.expire("cmd:ex", 30, false, true) !? false)
+    assert((con.getex("cmd:ex", 0, 0, 0, 0, true) !? null) == "hello")
+    assert((con.ttl("cmd:ex") !? 0) == -1)
+    let future_ms = (con.time() !? 0) * 1000 + 60_000
+    assert(con.pexpire_at("cmd:ex", future_ms) !? false)
+    assert((con.pttl("cmd:ex") !? 0) > 0)
+    con.del("cmd:ex") _
+
+    // Lists: lmove, blmove, lpop_many, rpop_many
+    con.del_many(.{ "cmd:l1", "cmd:l2" }) _
+    con.rpush_many("cmd:l1", .{ "a", "b", "c", "d" }) ! { assert(false) return }
+    assert((con.lmove("cmd:l1", "cmd:l2", true, false) !? null) == "a")
+    assert((con.blmove("cmd:l1", "cmd:l2", false, true, 1.0) !? null) == "d")
+    let popped = con.lpop_many("cmd:l1", 2) ! { assert(false) return }
+    assert(popped.length == 2)
+    assert((popped.get(0) !? "") == "b")
+    assert((popped.get(1) !? "") == "c")
+    let rpopped = con.rpop_many("cmd:l2", 2) ! { assert(false) return }
+    assert(rpopped.length == 2)
+    con.del_many(.{ "cmd:l1", "cmd:l2" }) _
+
+    // Sets: smismember, spop_many, empty-input guards
+    con.del("cmd:s1") _
+    con.sadd_many("cmd:s1", .{ "a", "b", "c" }) ! { assert(false) return }
+    let flags = con.smismember("cmd:s1", .{ "a", "z", "c" }) ! { assert(false) return }
+    assert(flags.length == 3)
+    assert((flags.get(0) !? false) == true)
+    assert((flags.get(1) !? true) == false)
+    assert((flags.get(2) !? false) == true)
+    let spopped = con.spop_many("cmd:s1", 2) ! { assert(false) return }
+    assert(spopped.length == 2)
+    assert((con.sinter(.{}) !? .{ "x" }).length == 0)
+    assert((con.sunion(.{}) !? .{ "x" }).length == 0)
+    assert((con.sdiff(.{}) !? .{ "x" }).length == 0)
+    assert((con.sinterstore("cmd:s1", .{}) !? 9) == 0)
+    con.del("cmd:s1") _
+
+    // Sorted sets: zmscore, zrange_by_score reverse, zunionstore, zinterstore, zpopmin_many, zpopmax_many
+    con.del_many(.{ "cmd:z1", "cmd:z2", "cmd:zu", "cmd:zi" }) _
+    con.zadd_many("cmd:z1", .{ "a" => 10, "b" => 20, "c" => 30 }) ! { assert(false) return }
+    con.zadd_many("cmd:z2", .{ "b" => 5, "c" => 15, "d" => 25 }) ! { assert(false) return }
+    let scores = con.zmscore("cmd:z1", .{ "a", "missing", "c" }) ! { assert(false) return }
+    assert(scores.length == 3)
+    assert((scores.get(0) !? null) == 10)
+    assert(!isset(scores.get(1) !? 1.0))
+    assert((scores.get(2) !? null) == 30)
+
+    let rev = con.zrange_by_score("cmd:z1", "10", "30", 0, 0, true) ! { assert(false) return }
+    assert(rev.length == 3 && (rev.get(0) !? "") == "c" && (rev.get(2) !? "") == "a")
+    let rev_s = con.zrange_by_score_with_scores("cmd:z1", "10", "30", 0, 2, true) ! { assert(false) return }
+    assert(rev_s.length == 2 && (rev_s.get(0) ! { assert(false) return }).member == "c")
+
+    assert((con.zunionstore("cmd:zu", .{ "cmd:z1", "cmd:z2" }, .{ 1.0, 2.0 }, "SUM") !? 0) == 4)
+    assert((con.zscore("cmd:zu", "b") !? 0) == 30)
+    assert((con.zinterstore("cmd:zi", .{ "cmd:z1", "cmd:z2" }) !? 0) == 2)
+    let pmin = con.zpopmin_many("cmd:z1", 2) ! { assert(false) return }
+    assert(pmin.length == 2 && (pmin.get(0) ! { assert(false) return }).member == "a")
+    let pmax = con.zpopmax_many("cmd:z2", 2) ! { assert(false) return }
+    assert(pmax.length == 2 && (pmax.get(0) ! { assert(false) return }).member == "d")
+    con.del_many(.{ "cmd:z1", "cmd:z2", "cmd:zu", "cmd:zi" }) _
+
+    // Streams: xpending_range, xautoclaim, xdel_many, xgroup_delconsumer, xtrim_minid, empty guards
+    con.del("cmd:st") _
+    assert((con.xread(.{}) !? .{}).length == 0)
+    assert((con.xreadgroup("g", "c", .{}) !? .{}).length == 0)
+    con.xgroup_create("cmd:st", "grp", "0") ! { assert(false) return }
+    let id1 = con.xadd("cmd:st", .{ "k" => "1" }) ! { assert(false) return }
+    let id2 = con.xadd("cmd:st", .{ "k" => "2" }) ! { assert(false) return }
+    let id3 = con.xadd("cmd:st", .{ "k" => "3" }) ! { assert(false) return }
+    let _ = con.xreadgroup("grp", "c1", .{ "cmd:st" => ">" }, 2) ! { assert(false) return }
+    let prange = con.xpending_range("cmd:st", "grp", "-", "+", 10, "c1") ! { assert(false) return }
+    assert(prange.length == 2)
+    assert((prange.get(0) ! { assert(false) return }).id == id1)
+    assert((prange.get(0) ! { assert(false) return }).consumer == "c1")
+
+    let ac = con.xautoclaim("cmd:st", "grp", "c2", 0, "0-0", 10) ! { println(E.message) assert(false) return }
+    assert(ac.entries.length == 2)
+    assert((ac.entries.get(0) ! { assert(false) return }).id == id1)
+    assert((con.xgroup_delconsumer("cmd:st", "grp", "c1") !? 9) == 0)
+    assert((con.xgroup_delconsumer("cmd:st", "grp", "c2") !? 0) == 2)
+    assert((con.xtrim_minid("cmd:st", id2, false) !? 0) == 1)
+    assert((con.xdel_many("cmd:st", .{ id2, id3 }) !? 0) == 2)
+    con.del("cmd:st") _
+
+    // Scan iterators: hscan_iter and zscan_iter
+    con.del_many(.{ "cmd:hscan", "cmd:zscan" }) _
+    con.hset_many("cmd:hscan", .{ "f1" => "1", "f2" => "2", "f3" => "3" }) ! { assert(false) return }
+    let hmap = con.hscan_iter("cmd:hscan", "f*", 2).all() ! { assert(false) return }
+    assert(hmap.length == 3 && (hmap.get("f2") !? "") == "2")
+
+    con.zadd_many("cmd:zscan", .{ "m1" => 1, "m2" => 2, "m3" => 3 }) ! { assert(false) return }
+    let zitems = con.zscan_iter("cmd:zscan", "m*", 2).all() ! { assert(false) return }
+    assert(zitems.length == 3)
+    con.del_many(.{ "cmd:hscan", "cmd:zscan" }) _
+}
+
+test "Cluster high-perf APIs, BITOP routing, and config propagation" {
+    let cluster = redis.connect_cluster(redis.ClusterConfig {
+        nodes: .{ "127.0.0.1:7101", "127.0.0.1:7102" }
+        client_name: "valk-cluster-client"
+        read_timeout_ms: 5000
+        write_timeout_ms: 5000
+        wait_timeout_ms: 3000
+        check_on_get: true
+    }) ! { println(E.message) assert(false) return }
+    defer cluster.close()
+
+    // Byte-slice & streaming APIs on Cluster
+    assert(cluster.set_bytes("cperf:k1", "cluster-bytes", 60) !? false)
+    let got = cluster.get_bytes("cperf:k1") ! { assert(false) return }
+    assert(isset(got) && got == "cluster-bytes")
+    let out = ByteBuffer.new()
+    let slen = cluster.get_stream("cperf:k1", out) ! { assert(false) return }
+    assert(isset(slen) && slen == 13 && out == "cluster-bytes")
+    cluster.del("cperf:k1") _
+
+    // BITOP routes by keys (args 2+), NOT by operator (arg 1)!
+    cluster.set("{bitop}:a", "\x0f") ! { assert(false) return }
+    cluster.set("{bitop}:b", "\x33") ! { assert(false) return }
+    let len = cluster.run(.{ "BITOP", "AND", "{bitop}:dst", "{bitop}:a", "{bitop}:b" }) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(len.to_uint() == 1)
+    assert((cluster.get("{bitop}:dst") !? null) == "\x03")
+    cluster.del_many(.{ "{bitop}:a", "{bitop}:b", "{bitop}:dst" }) _
+
+    // BITOP across different slots throws CROSSSLOT before sending
+    let cross = false
+    cluster.run(.{ "BITOP", "OR", "bitop_dst_a", "bitop_src_b" }) ! {
+        assert(E is .cluster)
+        assert(E.error_code == "CROSSSLOT")
+        cross = true
+    }
+    assert(cross)
+}

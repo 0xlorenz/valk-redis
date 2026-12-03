@@ -2,11 +2,11 @@ trait HashCommands {
 
     /// Returns one field of a hash, or null when the field or the key does not exist.
     + fn hget(key: String, field: String) ?String !Error {
-        return (this.run(.{ "HGET", key, field }) !>).to_string_or_null()
+        return this.fast_str_key_str("HGET", key, field) !>
     }
     /// Sets one field of a hash and returns whether the field is new.
     + fn hset(key: String, field: String, value: String) bool !Error {
-        return (this.run(.{ "HSET", key, field, value }) !>).to_int() > 0
+        return (this.fast_int_key_str_str("HSET", key, field, value) !>) > 0
     }
     /// Sets several fields of a hash and returns how many of them are new.
     + fn hset_many(key: String, values: Map[String]) uint !Error {
@@ -20,7 +20,7 @@ trait HashCommands {
     }
     /// Sets one field of a hash only when it does not exist yet.
     + fn hsetnx(key: String, field: String, value: String) bool !Error {
-        return (this.run(.{ "HSETNX", key, field, value }) !>).to_int() > 0
+        return (this.fast_int_key_str_str("HSETNX", key, field, value) !>) > 0
     }
     /// Removes one field of a hash and returns whether it existed.
     + fn hdel(key: String, field: String) bool !Error {
@@ -39,7 +39,7 @@ trait HashCommands {
     }
     /// Returns every field of a hash with its value, or an empty map when the key does not exist.
     + fn hgetall(key: String) Map[String] !Error {
-        return (this.run(.{ "HGETALL", key }) !>).to_string_map()
+        return this.fast_hgetall(key) !>
     }
     /// Returns the values of several fields; a field that does not exist becomes null.
     + fn hmget(key: String, fields: Array[String]) Array[?String] !Error {
@@ -58,7 +58,8 @@ trait HashCommands {
     }
     /// Returns how many fields a hash has.
     + fn hlen(key: String) uint !Error {
-        return (this.run(.{ "HLEN", key }) !>).to_uint()
+        let v = this.fast_int_key("HLEN", key) !>
+        return v > 0 ? v.to(uint) : 0
     }
     /// Adds `amount` to a number held in a field and returns the result.
     + fn hincr_by(key: String, field: String, amount: int) int !Error {

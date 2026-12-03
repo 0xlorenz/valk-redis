@@ -1,9 +1,15 @@
 use valk.net
+use valk.time
 
 // Bytes asked from the socket per read
 value RECV_CHUNK (65536)
-// How deep a reply may nest before it is refused
-value MAX_DEPTH (64)
+// Default nesting depth limit when Config.max_depth is 0
+value DEFAULT_MAX_DEPTH (64)
+// Buffers grown beyond this size shrink back down once drained
+value MAX_IDLE_BUF_SIZE (256 * 1024)
+value SHRINK_BUF_SIZE (65536)
+// Upper bound on initial Array capacity preallocated from an untrusted wire count
+value MAX_PREALLOC_ITEMS (1024)
 
 /// Opens a connection described by a `Config` and logs in.
 ///
@@ -15,44 +21,55 @@ value MAX_DEPTH (64)
 
     let tls = config.tls
     if isset(tls) {
-        let ssl = net.Ssl.new()
-        ssl.set_verify(tls.verify)
-        let ca_file = tls.ca_file
-        if isset(ca_file) : ssl.set_ca_cert(ca_file) ! throw .tls("Cannot read the CA file '" + ca_file + "'")
-        let ca_dir = tls.ca_dir
-        if isset(ca_dir) : ssl.set_ca_cert_dir(ca_dir) ! throw .tls("Cannot read the CA directory '" + ca_dir + "'")
-        let certificate = tls.certificate_file
-        if isset(certificate) {
-            let key = tls.private_key_file ?? certificate
-            ssl.set_certificate(certificate, key, tls.key_password) ! {
-                sock.close() _
-                throw .tls("Cannot use the client certificate '" + certificate + "' with the key '" + key + "'")
-            }
-        }
-        let host = tls.host.length > 0 ? tls.host : config.host
-        ssl.set_host(host) ! throw .tls("Cannot use '" + host + "' as the certificate name")
-        sock.ssl_connect(ssl, config.timeout_ms) ! {
+        configure_tls(sock, tls, config.host, config.timeout_ms) ! {
             sock.close() _
-            throw .tls("TLS handshake failed: " + ssl.get_error_message())
+            throw E
         }
     }
 
+    let now = time.mono_ms()
     let con = Connection {
         con: sock
         config: config
         db: config.db
         protocol: config.protocol
         tls_active: isset(tls)
+        created_at_ms: now
+        last_used_at_ms: now
     }
-    // A blocking command may wait for a long time; connecting had its own timeout
-    sock.set_timeouts(0, 0)
+    // Honor connect timeout during HELLO / AUTH / SELECT / CLIENT SETNAME handshake
+    sock.set_timeouts(config.timeout_ms, config.timeout_ms)
 
     con.init() ! {
         con.close()
         throw E
     }
 
+    // Apply post-connect I/O timeouts (0, 0 by default so blocking commands can wait)
+    sock.set_timeouts(config.read_timeout_ms, config.write_timeout_ms)
+
     return con
+}
+
+fn configure_tls(sock: net.TcpConnection, tls: TlsOptions, default_host: String, timeout_ms: uint) !Error {
+    let ssl = net.Ssl.new()
+    ssl.set_verify(tls.verify)
+    let ca_file = tls.ca_file
+    if isset(ca_file) : ssl.set_ca_cert(ca_file) ! throw .tls("Cannot read the CA file '" + ca_file + "'")
+    let ca_dir = tls.ca_dir
+    if isset(ca_dir) : ssl.set_ca_cert_dir(ca_dir) ! throw .tls("Cannot read the CA directory '" + ca_dir + "'")
+    let certificate = tls.certificate_file
+    if isset(certificate) {
+        let key = tls.private_key_file ?? certificate
+        ssl.set_certificate(certificate, key, tls.key_password) ! {
+            throw .tls("Cannot use the client certificate '" + certificate + "' with the key '" + key + "'")
+        }
+    }
+    let host = tls.host.length > 0 ? tls.host : default_host
+    ssl.set_host(host) ! throw .tls("Cannot use '" + host + "' as the certificate name")
+    sock.ssl_connect(ssl, timeout_ms) ! {
+        throw .tls("TLS handshake failed: " + ssl.get_error_message())
+    }
 }
 
 fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
@@ -60,6 +77,9 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
         return net.unix_client(unix_path, config.timeout_ms) ! {
             throw .connect("Failed to connect to Unix socket '%{unix_path}'")
         }
+    }
+    if config.port == 0 || config.port > 65535 {
+        throw .connect("Invalid TCP port %{config.port}")
     }
     return net.tcp_client(config.host, config.port.to(u16), config.timeout_ms) ! {
         throw .connect("Failed to connect to %{config.host}:%{config.port}")
@@ -101,20 +121,33 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
     read_offset: uint (0) // Start of the unread bytes in data_in; everything before was consumed
     // Data out
     out: ByteBuffer (.new()) // Commands waiting for flush()
+    scratch: ByteBuffer (.new(64)) // Reusable buffer for zero-alloc formatting
     /// Server properties reported by `HELLO`, such as `version` and `role`. Empty on RESP2.
     ~ server_info: Map[String] (.{})
     /// Out-of-band messages that arrived between commands, oldest first. `next_message` takes
     /// them from here.
     pushes: Array[Value] (.{})
-    /// How many channels and patterns this connection is subscribed to.
+    /// How many channels, patterns, and sharded channels this connection is subscribed to.
     ~+ subscriptions: uint (0)
+    subscribed_channels: Map[bool] (.{})
+    subscribed_patterns: Map[bool] (.{})
+    subscribed_sharded: Map[bool] (.{})
     /// Prints every command and reply when true.
     + debug: bool (false)
     /// Whether `close` was called, or the server closed the connection.
-    ~ closed: bool (false)
+    ~+ closed: bool (false)
+    /// Whether the connection stream may be out of sync after a timeout, protocol error, or partial write.
+    ~+ tainted: bool (false)
+    /// Whether a `MULTI` transaction is currently open on this connection.
+    ~+ in_transaction: bool (false)
+    watching: bool (false)
     /// Whether the server refused a write with `READONLY`: it is a replica now, as a primary
     /// becomes one after a failover. A pool made with `Pool.from_sentinel` drops it.
-    ~ saw_readonly: bool (false)
+    ~+ saw_readonly: bool (false)
+    // Pool lifecycle metadata
+    checked_out: bool (false)
+    created_at_ms: uint (0)
+    last_used_at_ms: uint (0)
 
     // A connection is a socket, not a value: a clone is the same connection
     fn clone() SELF {
@@ -145,24 +178,46 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
             }
         }
         if config.db > 0 : this.select(config.db) !>
+        if config.client_name.length > 0 {
+            this.run(.{ "CLIENT", "SETNAME", config.client_name }) !>
+        }
     }
 
     /// Selects another database.
     + fn select(db: uint) !Error {
-        this.run(.{ "SELECT", db }) !>
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(2)
+        this.write_bulk_str("SELECT")
+        this.write_bulk_uint(db)
+        this.flush() !>
+        this.receive_checked() !>
         this.db = db
     }
 
     /// Sends `PING` and returns whether the server answered.
+    ///
+    /// Works both on normal connections and on subscribed RESP2/RESP3 connections.
     + fn ping() bool {
-        let reply = this.run(.{ "PING" }) !? Value.null()
-        return reply.to_string() == "PONG"
+        if this.closed : return false
+        this.write_array_header(1)
+        this.write_bulk_str("PING")
+        this.flush() ! return false
+        let reply = this.receive() ! return false
+        if reply.type == TYPE.error : return false
+        if reply.to_string() == "PONG" : return true
+        // RESP2 subscribed connections reply to PING with ["pong", ""]
+        if reply.is_array() {
+            let first = (reply.get(0) !? Value.null()).to_string()
+            if first.equals_ignore_ascii_case("pong") : return true
+        }
+        return false
     }
 
     /// Sets the socket read and write timeouts in milliseconds; 0 waits forever (the default).
     ///
-    /// A read that runs out of time throws `timeout` and leaves the reply where it was, so the
-    /// connection has to be closed afterwards. Blocking commands take their own timeout instead.
+    /// A read that runs out of time throws `timeout` and marks the connection `tainted`, so it
+    /// must be closed (and a `Pool` will close it on `put`). Blocking commands take their own
+    /// timeout instead.
     + fn set_timeouts(read_timeout_ms: uint, write_timeout_ms: uint) {
         this.con.set_timeouts(read_timeout_ms, write_timeout_ms)
     }
@@ -171,9 +226,48 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
     + fn close() {
         if this.closed : return
         this.closed = true
-        this.write_command(.{ "QUIT" })
-        this.flush() _
+        // Never flush abandoned pipeline bytes before QUIT
+        this.out.clear()
+        if !this.tainted {
+            this.write_array_header(1)
+            this.write_bulk_str("QUIT")
+            this.flush() _
+        }
         this.con.close() _
+        this.data_in.release_storage()
+        this.read_offset = 0
+        this.out.release_storage()
+    }
+
+    //
+    // Limits & buffer management
+    //
+
+    fn max_depth_limit() uint {
+        return this.config.max_depth > 0 ? this.config.max_depth : DEFAULT_MAX_DEPTH
+    }
+
+    fn enqueue_push(value: Value) {
+        let cap = this.config.max_pushes
+        if cap > 0 && this.pushes.length >= cap {
+            this.pushes.pop_first() _
+        }
+        this.pushes.append(value)
+    }
+
+    fn maybe_shrink_in() {
+        if this.read_offset >= this.data_in.length {
+            this.data_in.clear()
+            this.read_offset = 0
+            if this.data_in.size > MAX_IDLE_BUF_SIZE {
+                this.data_in.shrink_capacity(SHRINK_BUF_SIZE)
+            }
+        }
+    }
+
+    fn fail_protocol(msg: String) !Error $throw {
+        this.tainted = true
+        throw .protocol(msg)
     }
 
     //
@@ -205,20 +299,84 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
         return this.receive() !>
     }
 
-    // Writes one command into the output buffer as a RESP array of bulk strings
-    fn write_command(args: Array[String]) {
+    // Zero-alloc RESP writers directly into `this.out`
+    fn write_array_header(count: uint) {
         let out = this.out
         out.write_byte('*')
-        out.write_uint_ascii(args.length)
+        out.write_uint_ascii(count)
         out.write("\r\n")
+    }
+
+    fn write_bulk_bytes(data: local &[u8]) {
+        let out = this.out
+        out.write_byte('$')
+        out.write_uint_ascii(data.length)
+        out.write("\r\n")
+        out.write(data)
+        out.write("\r\n")
+    }
+
+    fn write_bulk_str(text: String) {
+        this.write_bulk_bytes(text)
+    }
+
+    fn write_bulk_uint(value: uint) {
+        let buf = [u8]{ 0 x 24 }
+        let pos: uint = 24
+        let v = value
+        if v == 0 {
+            pos--
+            buf[pos] = '0'
+        } else {
+            while v > 0 {
+                pos--
+                buf[pos] = '0' + (v % 10).to(u8)
+                v = v / 10
+            }
+        }
+        this.write_bulk_bytes(buf.view(pos, 24 - pos))
+    }
+
+    fn write_bulk_int(value: int) {
+        if value >= 0 {
+            this.write_bulk_uint(value.to(uint))
+            return
+        }
+        let buf = [u8]{ 0 x 24 }
+        let pos: uint = 24
+        // Safe for int.$min without overflow
+        let v: uint = (0 - (value + 1)).to(uint) + 1
+        while v > 0 {
+            pos--
+            buf[pos] = '0' + (v % 10).to(u8)
+            v = v / 10
+        }
+        pos--
+        buf[pos] = '-'
+        this.write_bulk_bytes(buf.view(pos, 24 - pos))
+    }
+
+    fn write_bulk_float(value: float) {
+        let scratch = this.scratch
+        scratch.clear()
+        scratch.write_f64_ascii_shortest(value)
+        this.write_bulk_bytes(scratch)
+    }
+
+    // Writes one command into the output buffer as a RESP array of bulk strings
+    fn write_command(args: Array[String]) {
+        this.write_array_header(args.length)
         each args as arg {
-            out.write_byte('$')
-            out.write_uint_ascii(arg.length)
-            out.write("\r\n")
-            out.write(arg)
-            out.write("\r\n")
+            this.write_bulk_str(arg)
         }
         if this.debug : println("SEND " + args.join(" "))
+    }
+
+    fn write_command_bytes(args: local &[local &[u8]]) {
+        this.write_array_header(args.length)
+        each args as arg {
+            this.write_bulk_bytes(arg)
+        }
     }
 
     // Sends everything written so far
@@ -227,99 +385,359 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
         if out.length == 0 : return
         this.con.write(out) ! {
             out.clear()
+            if out.size > MAX_IDLE_BUF_SIZE : out.shrink_capacity(SHRINK_BUF_SIZE)
+            this.tainted = true
             this.closed = true
+            if E is .timeout : throw .timeout("Writing to the server timed out")
             if E is .closed : throw .closed("The connection is closed")
             throw .connect("Failed to send bytes to the server")
         }
         out.clear()
+        if out.size > MAX_IDLE_BUF_SIZE : out.shrink_capacity(SHRINK_BUF_SIZE)
     }
 
     //
     // Receiving
     //
 
+    // Reads the next reply and throws if it is a server/cluster error.
+    fn receive_checked() Value !Error {
+        let reply = this.receive() !>
+        if reply.type == TYPE.error : throw_reply_error(reply)
+        return reply
+    }
+
     // Reads the next reply. Out-of-band messages are put aside for `next_message`.
     fn receive() Value !Error {
         while true {
             let value = this.read_value(0) !>
             if value.type == TYPE.push {
-                this.pushes.append(value)
+                this.enqueue_push(value)
                 continue
             }
+            if this.protocol == 2 && this.subscriptions > 0 && is_pubsub_message(value) {
+                this.enqueue_push(value)
+                continue
+            }
+            this.maybe_shrink_in()
             return value
         }
     }
 
+    // Checks whether the next byte is the RESP3 end-of-stream sentinel `.` and consumes `.\r\n` if so
+    fn consume_stream_end() bool !Error {
+        this.ensure(1) !>
+        if this.data_in.get(this.read_offset) != '.' : return false
+        let line = this.read_line() !>
+        if line != "." : this.fail_protocol("Invalid RESP3 stream end marker '" + line + "'")
+        return true
+    }
+
+    // Reads a RESP3 streamed bulk string (`$?\r\n` followed by `;<len>\r\n<bytes>\r\n` ... `;0\r\n`)
+    fn read_streamed_bulk() String !Error {
+        let buf = ByteBuffer.new()
+        let max_bulk = this.config.max_bulk_size
+        let total: uint = 0
+        while true {
+            let line = this.read_line() !>
+            if line.length < 2 || line[0] != ';' {
+                this.fail_protocol("Invalid RESP3 streamed string chunk header '" + line + "'")
+            }
+            let chunk_len = this.parse_int(line.range(1, line.length - 1)) !>
+            if chunk_len < 0 : this.fail_protocol("Negative RESP3 streamed string chunk length")
+            let len = chunk_len.to(uint)
+            if len == 0 : break
+            total = total.checked_add(len) ! this.fail_protocol("Streamed bulk string length overflow")
+            if max_bulk > 0 && total > max_bulk {
+                this.fail_protocol("Bulk string length %{total} exceeds limit %{max_bulk}")
+            }
+            this.read_bytes_into(len, buf) !>
+        }
+        return buf.into_string()
+    }
+
     // Parses one reply, whatever its type
     fn read_value(depth: uint) Value !Error {
-        if depth > MAX_DEPTH : throw .protocol("The reply nests deeper than %{MAX_DEPTH} levels")
-        let line = this.read_line() !>
-        if line.length == 0 : throw .protocol("The server sent an empty line")
-        let type = line[0]
-        let rest = line.range(1, line.length - 1)
-        if this.debug : println("RECV " + line)
+        let max_depth = this.max_depth_limit()
+        if depth > max_depth : this.fail_protocol("The reply nests deeper than %{max_depth} levels")
 
-        if type == '+' : return Value { type: TYPE.string, string_value: rest }
-        if type == ':' : return Value { type: TYPE.int, int_value: parse_int(rest) !> }
-        if type == '-' {
-            let code = first_word(rest)
-            if code == "READONLY" : this.saw_readonly = true
-            return Value { type: TYPE.error, string_value: rest, code: code }
-        }
-        if type == '_' : return Value.null() // RESP3 null
-        if type == '#' : return Value { type: TYPE.bool, bool_value: rest == "t" } // RESP3 bool
-        if type == '(' : return Value { type: TYPE.big_number, string_value: rest } // RESP3 big number
-        // RESP3 double; `inf`, `-inf` and `nan` parse as themselves
-        if type == ',' : return Value { type: TYPE.float, float_value: rest.to_float() !? 0 }
-        if type == '$' || type == '=' || type == '!' {
-            let length = parse_int(rest) !>
-            if length < 0 : return Value.null() // RESP2 null bulk string
-            let data = this.read_bytes(length.to(uint)) !>
-            if type == '!' {
-                let code = first_word(data)
-                if code == "READONLY" : this.saw_readonly = true
-                return Value { type: TYPE.error, string_value: data, code: code }
-            }
-            if type == '=' {
-                // Verbatim string: three letters, a colon, then the text
-                if data.length >= 4 && data[3] == ':' {
-                    return Value { type: TYPE.verbatim, string_value: data.range(4, data.length - 4), code: data.range(0, 3) }
+        let attr_frames: uint = 0
+        while true {
+            let line = this.read_line() !>
+            if line.length == 0 : this.fail_protocol("The server sent an empty line")
+            let type = line[0]
+            let rest = line.range(1, line.length - 1)
+            if this.debug : println("RECV " + line)
+
+            if type == '|' {
+                // RESP3 attributes describe the reply that follows; discard iteratively so
+                // chained `|0\r\n` frames cannot bypass depth limits or overflow the stack.
+                if attr_frames++ >= max_depth {
+                    this.fail_protocol("Too many consecutive RESP3 attribute frames")
                 }
-                return Value { type: TYPE.verbatim, string_value: data }
+                this.skip_attributes(rest, depth + 1) !>
+                continue
             }
-            return Value { type: TYPE.string, string_value: data }
-        }
-        if type == '*' || type == '~' || type == '>' || type == '%' {
-            let count = parse_int(rest) !>
-            if count < 0 : return Value.null() // RESP2 null array
-            let items_count = count.to(uint)
-            if type == '%' : items_count *= 2 // A map sends its keys and values as pairs
-            let items = Array[Value].new(items_count)
-            let i: uint = 0
-            while i++ < items_count {
-                let item = this.read_value(depth + 1) !>
-                items.append(item)
+
+            if type == '+' : return Value { type: TYPE.string, string_value: rest }
+            if type == ':' : return Value { type: TYPE.int, int_value: this.parse_int(rest) !> }
+            if type == '-' {
+                let code = first_word(rest)
+                if code == "READONLY" : this.saw_readonly = true
+                return Value { type: TYPE.error, string_value: rest, code: code }
             }
-            let value_type = TYPE.array
-            if type == '~' : value_type = TYPE.set
-            else if type == '>' : value_type = TYPE.push
-            else if type == '%' : value_type = TYPE.map
-            return Value { type: value_type, items: items }
-        }
-        if type == '|' {
-            // RESP3 attributes describe the reply that follows; nothing here uses them
-            let count = parse_int(rest) !>
-            let i: uint = 0
-            while i++ < count.to(uint) * 2 {
-                this.read_value(depth + 1) !>
+            if type == '_' {
+                if rest.length != 0 : this.fail_protocol("Invalid RESP3 null payload '" + rest + "'")
+                return Value.null()
             }
-            return this.read_value(depth) !>
+            if type == '#' {
+                if rest == "t" : return Value { type: TYPE.bool, bool_value: true }
+                if rest == "f" : return Value { type: TYPE.bool, bool_value: false }
+                this.fail_protocol("Invalid RESP3 boolean '" + rest + "'")
+            }
+            if type == '(' {
+                if !is_valid_big_number(rest) : this.fail_protocol("Invalid RESP3 big number '" + rest + "'")
+                return Value { type: TYPE.big_number, string_value: rest }
+            }
+            if type == ',' {
+                let f = rest.to_float() ! this.fail_protocol("Invalid RESP3 double '" + rest + "'")
+                return Value { type: TYPE.float, float_value: f }
+            }
+            if type == '$' && rest == "?" {
+                let data = this.read_streamed_bulk() !>
+                return Value { type: TYPE.string, string_value: data }
+            }
+            if type == '$' || type == '=' || type == '!' {
+                let length = this.parse_int(rest) !>
+                if length < 0 {
+                    if type == '$' && length == -1 : return Value.null() // RESP2 null bulk string
+                    this.fail_protocol("Invalid negative bulk length %{length}")
+                }
+                let data = this.read_bytes(length.to(uint)) !>
+                if type == '!' {
+                    let code = first_word(data)
+                    if code == "READONLY" : this.saw_readonly = true
+                    return Value { type: TYPE.error, string_value: data, code: code }
+                }
+                if type == '=' {
+                    // Verbatim string: three letters, a colon, then the text
+                    if data.length >= 4 && data[3] == ':' {
+                        return Value { type: TYPE.verbatim, string_value: data.range(4, data.length - 4), code: data.range(0, 3) }
+                    }
+                    return Value { type: TYPE.verbatim, string_value: data }
+                }
+                return Value { type: TYPE.string, string_value: data }
+            }
+            if type == '*' || type == '~' || type == '>' || type == '%' {
+                let value_type = TYPE.array
+                if type == '~' : value_type = TYPE.set
+                else if type == '>' : value_type = TYPE.push
+                else if type == '%' : value_type = TYPE.map
+
+                if rest == "?" && (type == '*' || type == '~' || type == '%') {
+                    let items = Array[Value]{}
+                    let max_items = this.config.max_items
+                    while true {
+                        if this.consume_stream_end() !> : break
+                        if max_items > 0 && items.length >= max_items {
+                            this.fail_protocol("Aggregate item count exceeds limit %{max_items}")
+                        }
+                        items.append(this.read_value(depth + 1) !>)
+                        if type == '%' {
+                            if max_items > 0 && items.length >= max_items {
+                                this.fail_protocol("Aggregate item count exceeds limit %{max_items}")
+                            }
+                            items.append(this.read_value(depth + 1) !>)
+                        }
+                    }
+                    return Value { type: value_type, items: items }
+                }
+
+                let count = this.parse_int(rest) !>
+                if count < 0 {
+                    if type == '*' && count == -1 : return Value.null() // RESP2 null array
+                    this.fail_protocol("Invalid negative aggregate length %{count}")
+                }
+                let items_count = count.to(uint)
+                if type == '%' {
+                    items_count = items_count.checked_add(items_count) ! this.fail_protocol("RESP map item count overflow")
+                }
+                let max_items = this.config.max_items
+                if max_items > 0 && items_count > max_items {
+                    this.fail_protocol("Aggregate item count %{items_count} exceeds limit %{max_items}")
+                }
+                let init_cap = items_count > MAX_PREALLOC_ITEMS ? MAX_PREALLOC_ITEMS : items_count
+                let items = Array[Value].new(init_cap)
+                let i: uint = 0
+                while i++ < items_count {
+                    let item = this.read_value(depth + 1) !>
+                    items.append(item)
+                }
+                return Value { type: value_type, items: items }
+            }
+            this.fail_protocol("The server sent a reply of unknown type '" + type.to_ascii_string() + "'")
         }
-        throw .protocol("The server sent a reply of unknown type '" + type.to_ascii_string() + "'")
+    }
+
+    // Skips a RESP3 attribute map (either fixed count or streamed `|?`) without allocating Values
+    fn skip_attributes(rest: String, depth: uint) !Error {
+        let max_items = this.config.max_items
+        if rest == "?" {
+            let count: uint = 0
+            while true {
+                if this.consume_stream_end() !> : break
+                count += 2
+                if max_items > 0 && count > max_items {
+                    this.fail_protocol("RESP3 attribute item count exceeds limit %{max_items}")
+                }
+                this.discard_value(depth) !>
+                this.discard_value(depth) !>
+            }
+            return
+        }
+        let count = this.parse_int(rest) !>
+        if count < 0 : this.fail_protocol("Negative RESP3 attribute count %{count}")
+        let ucount = count.to(uint)
+        let items_count = ucount.checked_add(ucount) ! this.fail_protocol("RESP3 attribute count overflow")
+        if max_items > 0 && items_count > max_items {
+            this.fail_protocol("RESP3 attribute item count %{items_count} exceeds limit %{max_items}")
+        }
+        let i: uint = 0
+        while i++ < items_count {
+            this.discard_value(depth) !>
+        }
+    }
+
+    // Reads and validates one RESP value without allocating Value trees or payload Strings
+    fn discard_value(depth: uint) !Error {
+        let max_depth = this.max_depth_limit()
+        if depth > max_depth : this.fail_protocol("The reply nests deeper than %{max_depth} levels")
+
+        let attr_frames: uint = 0
+        while true {
+            let line = this.read_line() !>
+            if line.length == 0 : this.fail_protocol("The server sent an empty line")
+            let type = line[0]
+            let rest = line.range(1, line.length - 1)
+            if this.debug : println("RECV " + line)
+
+            if type == '|' {
+                if attr_frames++ >= max_depth {
+                    this.fail_protocol("Too many consecutive RESP3 attribute frames")
+                }
+                this.skip_attributes(rest, depth + 1) !>
+                continue
+            }
+            if type == '+' : return
+            if type == ':' {
+                this.parse_int(rest) !>
+                return
+            }
+            if type == '-' {
+                if first_word(rest) == "READONLY" : this.saw_readonly = true
+                return
+            }
+            if type == '_' {
+                if rest.length != 0 : this.fail_protocol("Invalid RESP3 null payload '" + rest + "'")
+                return
+            }
+            if type == '#' {
+                if rest != "t" && rest != "f" : this.fail_protocol("Invalid RESP3 boolean '" + rest + "'")
+                return
+            }
+            if type == '(' {
+                if !is_valid_big_number(rest) : this.fail_protocol("Invalid RESP3 big number '" + rest + "'")
+                return
+            }
+            if type == ',' {
+                rest.to_float() ! this.fail_protocol("Invalid RESP3 double '" + rest + "'")
+                return
+            }
+            if type == '$' && rest == "?" {
+                let max_bulk = this.config.max_bulk_size
+                let total: uint = 0
+                while true {
+                    let cline = this.read_line() !>
+                    if cline.length < 2 || cline[0] != ';' {
+                        this.fail_protocol("Invalid RESP3 streamed string chunk header '" + cline + "'")
+                    }
+                    let chunk_len = this.parse_int(cline.range(1, cline.length - 1)) !>
+                    if chunk_len < 0 : this.fail_protocol("Negative RESP3 streamed string chunk length")
+                    let len = chunk_len.to(uint)
+                    if len == 0 : break
+                    total = total.checked_add(len) ! this.fail_protocol("Streamed bulk string length overflow")
+                    if max_bulk > 0 && total > max_bulk {
+                        this.fail_protocol("Bulk string length %{total} exceeds limit %{max_bulk}")
+                    }
+                    this.skip_bytes(len) !>
+                }
+                return
+            }
+            if type == '$' || type == '=' || type == '!' {
+                let length = this.parse_int(rest) !>
+                if length < 0 {
+                    if type == '$' && length == -1 : return
+                    this.fail_protocol("Invalid negative bulk length %{length}")
+                }
+                let ulen = length.to(uint)
+                let max_bulk = this.config.max_bulk_size
+                if max_bulk > 0 && ulen > max_bulk {
+                    this.fail_protocol("Bulk string length %{ulen} exceeds limit %{max_bulk}")
+                }
+                if type == '!' {
+                    let data = this.read_bytes(ulen) !>
+                    if first_word(data) == "READONLY" : this.saw_readonly = true
+                    return
+                }
+                this.skip_bytes(ulen) !>
+                return
+            }
+            if type == '*' || type == '~' || type == '>' || type == '%' {
+                let max_items = this.config.max_items
+                if rest == "?" && (type == '*' || type == '~' || type == '%') {
+                    let seen: uint = 0
+                    while true {
+                        if this.consume_stream_end() !> : break
+                        seen++
+                        if max_items > 0 && seen > max_items {
+                            this.fail_protocol("Aggregate item count exceeds limit %{max_items}")
+                        }
+                        this.discard_value(depth + 1) !>
+                        if type == '%' {
+                            seen++
+                            if max_items > 0 && seen > max_items {
+                                this.fail_protocol("Aggregate item count exceeds limit %{max_items}")
+                            }
+                            this.discard_value(depth + 1) !>
+                        }
+                    }
+                    return
+                }
+                let count = this.parse_int(rest) !>
+                if count < 0 {
+                    if type == '*' && count == -1 : return
+                    this.fail_protocol("Invalid negative aggregate length %{count}")
+                }
+                let items_count = count.to(uint)
+                if type == '%' {
+                    items_count = items_count.checked_add(items_count) ! this.fail_protocol("RESP map item count overflow")
+                }
+                if max_items > 0 && items_count > max_items {
+                    this.fail_protocol("Aggregate item count %{items_count} exceeds limit %{max_items}")
+                }
+                let i: uint = 0
+                while i++ < items_count {
+                    this.discard_value(depth + 1) !>
+                }
+                return
+            }
+            this.fail_protocol("The server sent a reply of unknown type '" + type.to_ascii_string() + "'")
+        }
     }
 
     // Reads up to the next \r\n and returns the line without it
     fn read_line() String !Error {
+        let max_line = this.config.max_line_length
         // Offsets are relative to read_offset: a fill() compacts the buffer and moves it
         let searched: uint = 0
         while true {
@@ -327,11 +745,19 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
             let start = this.read_offset
             let found = buf.index_of('\n', start + searched) ! {
                 searched = buf.length - start
+                if max_line > 0 && searched > max_line + 1 {
+                    this.fail_protocol("The server sent a line longer than %{max_line} bytes")
+                }
                 this.fill() !>
                 continue
             }
-            let length = found - start
-            if length > 0 && buf.get(found - 1) == '\r' : length--
+            if found == start || buf.get(found - 1) != '\r' {
+                this.fail_protocol("The server sent a line without a CRLF terminator")
+            }
+            let length = found - start - 1
+            if max_line > 0 && length > max_line {
+                this.fail_protocol("The server sent a line longer than %{max_line} bytes")
+            }
             this.read_offset = found + 1
             return buf.range(start, length)
         }
@@ -339,10 +765,59 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
 
     // Reads `length` bytes plus the \r\n that follows them
     fn read_bytes(length: uint) String !Error {
-        this.ensure(length + 2) !>
+        let max_bulk = this.config.max_bulk_size
+        if max_bulk > 0 && length > max_bulk {
+            this.fail_protocol("Bulk string length %{length} exceeds limit %{max_bulk}")
+        }
+        let total = length.checked_add(2) ! this.fail_protocol("Bulk string length overflow")
+        this.ensure(total) !>
+        if this.data_in.get(this.read_offset + length) != '\r' || this.data_in.get(this.read_offset + length + 1) != '\n' {
+            this.fail_protocol("Bulk string missing CRLF terminator")
+        }
         let data = this.data_in.range(this.read_offset, length)
-        this.read_offset += length + 2
+        this.read_offset += total
         return data
+    }
+
+    // Appends `length` bytes directly into `out` and verifies trailing \r\n
+    fn read_bytes_into(length: uint, out: ByteBuffer) !Error {
+        let remaining = length
+        while remaining > 0 {
+            let avail = this.data_in.length - this.read_offset
+            if avail == 0 {
+                this.fill() !>
+                continue
+            }
+            let take = avail < remaining ? avail : remaining
+            out.write(this.data_in.view(this.read_offset, take))
+            this.read_offset += take
+            remaining -= take
+        }
+        this.ensure(2) !>
+        if this.data_in.get(this.read_offset) != '\r' || this.data_in.get(this.read_offset + 1) != '\n' {
+            this.fail_protocol("Bulk string missing CRLF terminator")
+        }
+        this.read_offset += 2
+    }
+
+    // Skips `length` bytes in O(RECV_CHUNK) memory and verifies trailing \r\n
+    fn skip_bytes(length: uint) !Error {
+        let remaining = length
+        while remaining > 0 {
+            let avail = this.data_in.length - this.read_offset
+            if avail == 0 {
+                this.fill() !>
+                continue
+            }
+            let take = avail < remaining ? avail : remaining
+            this.read_offset += take
+            remaining -= take
+        }
+        this.ensure(2) !>
+        if this.data_in.get(this.read_offset) != '\r' || this.data_in.get(this.read_offset + 1) != '\n' {
+            this.fail_protocol("Bulk string missing CRLF terminator")
+        }
+        this.read_offset += 2
     }
 
     // Waits until `amount` unread bytes are in the buffer
@@ -354,7 +829,7 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
 
     // Reads more bytes from the socket. Everything already consumed is dropped first, so the
     // buffer is compacted once per socket read instead of once per reply.
-    fn fill() !Error {
+    fn fill(taint_on_timeout: bool (true)) !Error {
         let buf = this.data_in
         if this.read_offset > 0 {
             buf.clear_until(this.read_offset)
@@ -363,13 +838,47 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
         buf.reserve(RECV_CHUNK)
         let spare = buf.view_spare(RECV_CHUNK)
         let count = this.con.read(spare) ! {
-            if E is .timeout : throw .timeout("The server did not answer in time")
+            if E is .timeout {
+                if taint_on_timeout : this.tainted = true
+                throw .timeout("The server did not answer in time")
+            }
+            this.tainted = true
             this.closed = true
             if E is .closed : throw .closed("The server closed the connection")
             throw .connect("Failed to read bytes from the socket")
         }
+        if count == 0 {
+            this.tainted = true
+            this.closed = true
+            throw .closed("The server closed the connection")
+        }
         buf.skip(count)
     }
+
+    fn parse_int(text: String) int !Error {
+        return text.to_int() ! this.fail_protocol("The server sent '" + text + "' where a number belongs")
+    }
+}
+
+fn is_valid_big_number(text: String) bool {
+    if text.length == 0 : return false
+    let i: uint = 0
+    if text[0] == '-' || text[0] == '+' {
+        if text.length == 1 : return false
+        i = 1
+    }
+    while i < text.length {
+        let ch = text[i]
+        if ch < '0' || ch > '9' : return false
+        i++
+    }
+    return true
+}
+
+fn is_pubsub_message(value: Value) bool {
+    if !value.is_array() : return false
+    let kind = (value.get(0) !? Value.null()).to_string()
+    return kind == "message" || kind == "pmessage" || kind == "smessage"
 }
 
 // The first word of an error reply is its code, such as WRONGTYPE
@@ -407,8 +916,4 @@ fn throw_reply_error(reply: Value) !Error $throw {
         throw .cluster("The cluster is moving the slot of this command; it can be retried in a moment: " + text, code)
     }
     throw .server(text, code)
-}
-
-fn parse_int(text: String) int !Error {
-    return text.to_int() ! throw .protocol("The server sent '" + text + "' where a number belongs")
 }
