@@ -266,7 +266,7 @@ extend Connection {
     /// Returns the server version, such as `7.2.4`.
     + fn server_version() String !Error {
         let info = this.info("server") !>
-        return info.get("redis_version") !? (info.get("valkey_version") !? "")
+        return info.get("redis_version") ! (info.get("valkey_version") ! "")
     }
     /// Returns the configuration settings matching a glob pattern.
     + fn config_get(pattern: String) Map[String] !Error {
@@ -287,6 +287,6 @@ extend Connection {
     /// Returns the Unix time of the server in seconds.
     + fn time() uint !Error {
         let reply = this.run(.{ "TIME" }) !>
-        return (reply.get(0) !? Value.null()).to_uint()
+        return (reply.get(0) ! Value.null()).to_uint()
     }
 }

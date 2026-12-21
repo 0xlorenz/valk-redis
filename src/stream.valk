@@ -142,7 +142,7 @@ trait StreamCommands {
     ///     let results = con.xread(.{ "events" => last }, 10, 2000) ! break
     ///     each results as result {
     ///         each result.entries as entry {
-    ///             println(entry.id + ": " + (entry.fields.get("type") !? ""))
+    ///             println(entry.id + ": " + (entry.fields.get("type") ! ""))
     ///             last = entry.id
     ///         }
     ///     }
@@ -222,14 +222,14 @@ trait StreamCommands {
     + fn xpending(key: String, group: String) PendingSummary !Error {
         let reply = this.run(.{ "XPENDING", key, group }) !>
         let summary = PendingSummary {
-            count: (reply.get(0) !? Value.null()).to_uint()
-            lowest: (reply.get(1) !? Value.null()).to_string()
-            highest: (reply.get(2) !? Value.null()).to_string()
+            count: (reply.get(0) ! Value.null()).to_uint()
+            lowest: (reply.get(1) ! Value.null()).to_string()
+            highest: (reply.get(2) ! Value.null()).to_string()
         }
-        let consumers = reply.get(3) !? Value.null()
+        let consumers = reply.get(3) ! Value.null()
         each consumers.to_array() as consumer {
-            let name = (consumer.get(0) !? Value.null()).to_string()
-            summary.consumers.set(name, (consumer.get(1) !? Value.null()).to_uint())
+            let name = (consumer.get(0) ! Value.null()).to_string()
+            summary.consumers.set(name, (consumer.get(1) ! Value.null()).to_uint())
         }
         return summary
     }
@@ -252,10 +252,10 @@ trait StreamCommands {
         let out = Array[PendingEntry]{}
         each reply.to_array() as item {
             out.append(PendingEntry {
-                id: (item.get(0) !? Value.null()).to_string()
-                consumer: (item.get(1) !? Value.null()).to_string()
-                idle_ms: (item.get(2) !? Value.null()).to_uint()
-                deliveries: (item.get(3) !? Value.null()).to_uint()
+                id: (item.get(0) ! Value.null()).to_string()
+                consumer: (item.get(1) ! Value.null()).to_string()
+                idle_ms: (item.get(2) ! Value.null()).to_uint()
+                deliveries: (item.get(3) ! Value.null()).to_uint()
             })
         }
         return out
@@ -282,8 +282,8 @@ trait StreamCommands {
         }
         if just_id : args.append("JUSTID")
         let reply = this.run(args) !>
-        let next_id = (reply.get(0) !? Value.null()).to_string()
-        let raw_entries = reply.get(1) !? Value.null()
+        let next_id = (reply.get(0) ! Value.null()).to_string()
+        let raw_entries = reply.get(1) ! Value.null()
         let entries = Array[StreamEntry]{}
         if just_id {
             each raw_entries.to_array() as item {
@@ -292,7 +292,7 @@ trait StreamCommands {
         } else {
             entries = stream_entries(raw_entries)
         }
-        let deleted = (reply.get(2) !? Value.null()).to_strings()
+        let deleted = (reply.get(2) ! Value.null()).to_strings()
         return AutoClaimResult {
             next_id: next_id
             entries: entries
@@ -326,8 +326,8 @@ fn stream_entries(reply: Value) Array[StreamEntry] {
     each reply.to_array() as item {
         if item.is_null() : continue
         out.append(StreamEntry {
-            id: (item.get(0) !? Value.null()).to_string()
-            fields: (item.get(1) !? Value.null()).to_string_map()
+            id: (item.get(0) ! Value.null()).to_string()
+            fields: (item.get(1) ! Value.null()).to_string_map()
         })
     }
     return out
@@ -345,8 +345,8 @@ fn stream_results(reply: Value) Array[StreamEntries] {
     }
     each reply.to_array() as item {
         out.append(StreamEntries {
-            stream: (item.get(0) !? Value.null()).to_string()
-            entries: stream_entries(item.get(1) !? Value.null())
+            stream: (item.get(0) ! Value.null()).to_string()
+            entries: stream_entries(item.get(1) ! Value.null())
         })
     }
     return out

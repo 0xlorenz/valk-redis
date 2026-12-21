@@ -286,8 +286,8 @@ test "RESP3 attributes, verbatim, big_number, NaN/Inf, streamed replies, and bou
         let v = con.run(.{ "LRANGE", "k", 0, -1 }) ! { assert(false) return }
         assert(v.type == redis.TYPE.array)
         assert(v.count == 2)
-        assert((v.get(0) !? redis.Value.null()).to_string() == "a")
-        assert((v.get(1) !? redis.Value.null()).to_string() == "b")
+        assert((v.get(0) ! redis.Value.null()).to_string() == "a")
+        assert((v.get(1) ! redis.Value.null()).to_string() == "b")
     }
     {
         let server, port = canned_server("%?\r\n+f1\r\n+v1\r\n+f2\r\n+v2\r\n.\r\n") ! { assert(false) return }
@@ -296,8 +296,8 @@ test "RESP3 attributes, verbatim, big_number, NaN/Inf, streamed replies, and bou
         defer con.close()
         let m = con.hgetall("k") ! { assert(false) return }
         assert(m.length == 2)
-        assert((m.get("f1") !? "") == "v1")
-        assert((m.get("f2") !? "") == "v2")
+        assert((m.get("f1") ! "") == "v1")
+        assert((m.get("f2") ! "") == "v2")
     }
     {
         let server, port = canned_server("~?\r\n+x\r\n+y\r\n.\r\n") ! { assert(false) return }

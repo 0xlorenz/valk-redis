@@ -190,8 +190,8 @@ fn scored_members(reply: Value) Array[ScoredMember] {
     if !isset(items) : return out
     let i: uint = 0
     while i + 1 < items.length {
-        let member = items.get(i) !? Value.null()
-        let score = items.get(i + 1) !? Value.null()
+        let member = items.get(i) ! Value.null()
+        let score = items.get(i + 1) ! Value.null()
         out.append(ScoredMember { member: member.to_string(), score: score.to_float() })
         i += 2
     }
@@ -200,5 +200,5 @@ fn scored_members(reply: Value) Array[ScoredMember] {
 
 fn first_scored_member(reply: Value) ?ScoredMember {
     let members = scored_members(reply)
-    return members.get(0) !? null
+    return members.get(0) ! null
 }

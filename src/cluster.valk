@@ -252,10 +252,10 @@ class Shard {
             let shard = this.shards.get(this.next_primary++ % this.shards.length) ! throw_no_node()
             return shard.primary
         }
-        let index = this.slots.get(slot.to(uint)) !? 0
+        let index = this.slots.get(slot.to(uint)) ! 0
         if index == 0 {
             this.refresh() !>
-            index = this.slots.get(slot.to(uint)) !? 0
+            index = this.slots.get(slot.to(uint)) ! 0
         }
         if index == 0 {
             throw .cluster("No node of the cluster serves slot %{slot}", "CLUSTERDOWN")
@@ -264,7 +264,7 @@ class Shard {
             throw .cluster("No node of the cluster serves slot %{slot}", "CLUSTERDOWN")
         }
         if replica && shard.replicas.length > 0 {
-            return shard.replicas.get(shard.next++ % shard.replicas.length) !? shard.primary
+            return shard.replicas.get(shard.next++ % shard.replicas.length) ! shard.primary
         }
         return shard.primary
     }
@@ -279,7 +279,7 @@ class Shard {
             }
         }
         this.refresh() _
-        let index = this.slots.get(slot) !? 0
+        let index = this.slots.get(slot) ! 0
         if index > 0 && (this.shards.get(index - 1) ! return).primary == node : return
         // Re-check all shards after refresh so we never append a duplicate Shard for `node`
         each this.shards as shard, i {
@@ -340,11 +340,11 @@ class Shard {
         let used: Map[bool] = .{}
         this.slots.set_all(0)
         each reply.to_array() as range {
-            let start = (range.get(0) !? Value.null()).to_uint()
-            let end = (range.get(1) !? Value.null()).to_uint()
-            let primary = node_address(range.get(2) !? Value.null(), default_host)
+            let start = (range.get(0) ! Value.null()).to_uint()
+            let end = (range.get(1) ! Value.null()).to_uint()
+            let primary = node_address(range.get(2) ! Value.null(), default_host)
             if primary.length == 0 : continue
-            let index = by_primary.get(primary) !? <{
+            let index = by_primary.get(primary) ! {
                 let primary_node = this.node(primary, false)
                 if primary_node.pool.readonly {
                     primary_node.pool.readonly = false
@@ -354,7 +354,7 @@ class Shard {
                 used.set(primary, true)
                 let i: uint = 3
                 while i < range.count {
-                    let replica = node_address(range.get(i) !? Value.null(), default_host)
+                    let replica = node_address(range.get(i) ! Value.null(), default_host)
                     if replica.length > 0 {
                         let want_ro = this.config.read_from_replicas
                         let replica_node = this.node(replica, want_ro)
@@ -369,7 +369,7 @@ class Shard {
                 }
                 shards.append(shard)
                 by_primary.set(primary, shards.length)
-                return shards.length
+                <- shards.length
             }
             let slot = start
             while slot <= end && slot < SLOT_COUNT {
@@ -445,7 +445,7 @@ class Shard {
 
     /// Sends `PING` to every primary and returns whether all of them answered.
     + fn ping() bool {
-        let replies = this.run_on_primaries(.{ "PING" }) !? Array[Value]{}
+        let replies = this.run_on_primaries(.{ "PING" }) ! Array[Value]{}
         if replies.length == 0 : return false
         each replies as reply {
             if reply.to_string() != "PONG" : return false
@@ -485,7 +485,7 @@ class Shard {
     /// Stores a script on every primary and returns its SHA-1.
     + fn script_load(source: String) String !Error {
         let replies = this.run_on_primaries(.{ "SCRIPT", "LOAD", source }) !>
-        return (replies.get(0) !? Value.null()).to_string()
+        return (replies.get(0) ! Value.null()).to_string()
     }
 
     /// Walks every key of the cluster, one primary after the other.
@@ -495,7 +495,7 @@ class Shard {
         each this.shards as shard {
             targets.append(NodeClient { cluster: this, node: shard.primary })
         }
-        let first = targets.pop_first() !? NodeClient { cluster: this, node: this.node(this.config.nodes.get(0) !? "127.0.0.1:6379") }
+        let first = targets.pop_first() ! NodeClient { cluster: this, node: this.node(this.config.nodes.get(0) ! "127.0.0.1:6379") }
         return ScanIterator { con: first, rest: targets, command: "SCAN", key: "", pattern: pattern, count: count }
     }
 
@@ -589,11 +589,11 @@ class NodeClient is Client {
                 again.append(i)
                 continue
             }
-            let batch = by_node.get(node.address) !? <{
+            let batch = by_node.get(node.address) ! {
                 let batch = Batch { node: node }
                 by_node.set(node.address, batch)
                 batches.append(batch)
-                return batch
+                <- batch
             }
             batch.indexes.append(i)
         }
@@ -642,7 +642,7 @@ class NodeClient is Client {
         again.sort()
         each again as i {
             let args = commands.get(i) ! continue
-            let reply = cluster.run_raw(args) !? <{ return error_value(E.message, E.error_code) }
+            let reply = cluster.run_raw(args) ! error_value(E.message, E.error_code)
             replies.set(i, reply) _
         }
         return replies
@@ -675,8 +675,8 @@ fn retry_delay(base_ms: uint, retry: uint) uint {
 // MOVED 3999 127.0.0.1:6381; an address without a host means the host of the node that answered
 fn parse_redirect(text: String, from: String) (uint, String) {
     let parts = text.split(" ")
-    let slot = (parts.get(1) !? "").to_uint() !? 0
-    let address = parts.get(2) !? from
+    let slot = (parts.get(1) ! "").to_uint() ! 0
+    let address = parts.get(2) ! from
     if address.length > 0 && address[0] == ':' {
         address = host_of(from) + address
     }
@@ -685,8 +685,8 @@ fn parse_redirect(text: String, from: String) (uint, String) {
 
 // One node of a CLUSTER SLOTS range: host, port, id, ...
 fn node_address(value: Value, default_host: String) String {
-    let host = (value.get(0) !? Value.null()).to_string()
-    let port = (value.get(1) !? Value.null()).to_uint()
+    let host = (value.get(0) ! Value.null()).to_string()
+    let port = (value.get(1) ! Value.null()).to_uint()
     if port == 0 || host == "?" : return ""
     if host.length == 0 : host = default_host
     return join_host_port(host, port)
@@ -705,34 +705,34 @@ fn split_host_port(address: String) (String, u32) {
 fn split_host_port_default(address: String, default_port: u32) (String, u32) {
     if address.length == 0 : return ("", default_port)
     if address[0] == '[' {
-        let close = address.index_of_byte(']') !? 0
+        let close = address.index_of_byte(']') ! 0
         if close == 0 : return (address.trim("["), default_port)
         let host = address.range(1, close - 1)
         if close + 1 < address.length && address[close + 1] == ':' {
             let port_str = address.range(close + 2, address.length - close - 2)
-            let port = (port_str.to_uint() !? default_port.to(uint)).to(u32)
+            let port = (port_str.to_uint() ! default_port.to(uint)).to(u32)
             return (host, port)
         }
         return (host, default_port)
     }
-    let first = address.index_of_byte(':') !? address.length
+    let first = address.index_of_byte(':') ! address.length
     if first == address.length : return (address, default_port)
     let last = last_colon(address)
     // Multiple colons without brackets means a bare IPv6 address without a port
     if first != last : return (address, default_port)
     let host = address.range(0, first)
     let port_str = address.range(first + 1, address.length - first - 1)
-    let port = (port_str.to_uint() !? default_port.to(uint)).to(u32)
+    let port = (port_str.to_uint() ! default_port.to(uint)).to(u32)
     return (host, port)
 }
 
 fn host_of(address: String) String {
     if address.length > 0 && address[0] == '[' {
-        let close = address.index_of_byte(']') !? 0
+        let close = address.index_of_byte(']') ! 0
         if close > 0 : return address.range(0, close + 1)
         return address
     }
-    let first = address.index_of_byte(':') !? address.length
+    let first = address.index_of_byte(':') ! address.length
     let last = last_colon(address)
     if first < address.length && first == last : return address.range(0, first)
     return address

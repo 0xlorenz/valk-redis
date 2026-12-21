@@ -13,7 +13,7 @@ use valk.sync
 /// fn handler(req: http.Request) http.Response {
 ///     let con = cache.get() ! return http.Response.text("cache down", 503)
 ///     defer cache.put(con)
-///     return http.Response.text(con.get("page") !? null ?? "")
+///     return http.Response.text(con.get("page") ! null ?? "")
 /// }
 /// ```
 ///

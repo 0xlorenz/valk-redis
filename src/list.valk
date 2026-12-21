@@ -101,13 +101,13 @@ trait ListCommands {
     + fn blpop(key: String, timeout_seconds: uint (0)) ?String !Error {
         let reply = this.blpop_many(.{ key }, timeout_seconds) !>
         if !isset(reply) : return null
-        return reply.get(1) !? null
+        return reply.get(1) ! null
     }
     /// Waits for a value at the tail of a list and takes it off.
     + fn brpop(key: String, timeout_seconds: uint (0)) ?String !Error {
         let reply = this.brpop_many(.{ key }, timeout_seconds) !>
         if !isset(reply) : return null
-        return reply.get(1) !? null
+        return reply.get(1) ! null
     }
     /// Waits for a value at the head of any of `keys`, in the order given.
     ///

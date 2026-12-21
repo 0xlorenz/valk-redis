@@ -28,7 +28,7 @@ test "Connecting through Sentinel" {
     // assuming it.
     assert(con.config.port == PRIMARY_PORT || con.config.port == REPLICA_PORT)
     con.set("sentinel:key", "written through sentinel") ! { println(E.message) assert(false) return }
-    assert((con.get("sentinel:key") !? null) == "written through sentinel")
+    assert((con.get("sentinel:key") ! null) == "written through sentinel")
 
     // Which is what ROLE says it is
     let role = con.run(.{ "ROLE" }) ! { assert(false) return }
@@ -86,11 +86,11 @@ test "The replicas the sentinels know" {
         return
     }
     assert(replicas.length == 1)
-    let address = replicas.get(0) !? ""
+    let address = replicas.get(0) ! ""
     assert(address.starts_with("127.0.0.1:"))
 
     // The one they name is a replica, which says so itself
-    let port = (address.range(10, address.length - 10).to_uint() !? 0).to(u32)
+    let port = (address.range(10, address.length - 10).to_uint() ! 0).to(u32)
     let replica = redis.connect("127.0.0.1", port, "", TEST_DB) ! { assert(false) return }
     defer replica.close()
     let role = replica.run(.{ "ROLE" }) ! { assert(false) return }
@@ -107,7 +107,7 @@ test "The replicas the sentinels know" {
 // Stopping the primary takes a few seconds to be noticed, so this one only runs when it is asked
 // for: REDIS_FAILOVER_TEST=1 make test
 synctest "A failover reaches the next connection" {
-    if (core.getenv("REDIS_FAILOVER_TEST") !? "") != "1" : return
+    if (core.getenv("REDIS_FAILOVER_TEST") ! "") != "1" : return
 
     let config = sentinel_config()
     let before = redis.connect_sentinel(config) ! { println(E.message) assert(false) return }
@@ -161,7 +161,7 @@ fn is_replica(port: u32) bool {
     let con = redis.connect("127.0.0.1", port, "", 0, "", 5000) ! return false
     defer con.close()
     let role = con.run(.{ "ROLE" }) ! return false
-    return (role.get(0) !? redis.Value.null()).to_string() == "slave"
+    return (role.get(0) ! redis.Value.null()).to_string() == "slave"
 }
 
 synctest "A pool made from the sentinels follows a failover" {

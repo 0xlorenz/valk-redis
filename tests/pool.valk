@@ -20,7 +20,7 @@ test "Pool" {
     // The same connection comes back out
     let again = pool.get() ! { assert(false) return }
     assert(pool.size == 1)
-    assert((again.get("pool:key") !? null) == "value")
+    assert((again.get("pool:key") ! null) == "value")
     pool.put(again)
 
     // Several at once open several connections

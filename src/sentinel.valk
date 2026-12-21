@@ -84,8 +84,8 @@
             last_message = "%{address} does not watch '" + config.master_name + "'"
             continue
         }
-        let primary_host = (answer.get(0) !? Value.null()).to_string()
-        let primary_port = (answer.get(1) !? Value.null()).to_uint().to(u32)
+        let primary_host = (answer.get(0) ! Value.null()).to_string()
+        let primary_port = (answer.get(1) ! Value.null()).to_uint().to(u32)
 
         let con = connect_with(Config {
             host: primary_host
@@ -146,9 +146,9 @@
         let out = Array[String]{}
         each answer.to_array() as replica {
             let fields = replica.to_string_map()
-            let ip = fields.get("ip") !? ""
-            let replica_port = (fields.get("port") !? "").to_uint() !? 0
-            let flags = fields.get("flags") !? ""
+            let ip = fields.get("ip") ! ""
+            let replica_port = (fields.get("port") ! "").to_uint() ! 0
+            let flags = fields.get("flags") ! ""
             // A replica the sentinels have given up on is no use to read from
             if flags.contains("s_down") || flags.contains("disconnected") : continue
             if ip.length > 0 && replica_port > 0 : out.append(join_host_port(ip, replica_port))
@@ -160,8 +160,8 @@
 
 // `ROLE` answers with the kind first: `master` on a primary
 fn is_master(con: Connection) bool {
-    let answer = con.run(.{ "ROLE" }) !? Value.null()
-    return (answer.get(0) !? Value.null()).to_string() == "master"
+    let answer = con.run(.{ "ROLE" }) ! Value.null()
+    return (answer.get(0) ! Value.null()).to_string() == "master"
 }
 
 fn split_address(address: String) (String, u32) {

@@ -23,12 +23,12 @@ test "TLS" {
     assert(con.tls_active)
     assert(con.ping())
     con.set("tls:key", "over tls") ! { assert(false) return }
-    assert((con.get("tls:key") !? null) == "over tls")
+    assert((con.get("tls:key") ! null) == "over tls")
 
     // Large values cross several TLS records
     let value = String.random(200000)
     con.set("tls:big", value) ! { assert(false) return }
-    assert((con.get("tls:big") !? null) == value)
+    assert((con.get("tls:big") ! null) == value)
     con.del_many(.{ "tls:key", "tls:big" }) ! { assert(false) return }
 }
 
@@ -74,7 +74,7 @@ test "TLS client certificate" {
     defer con.close()
     assert(con.tls_active)
     con.set("tls:mtls", "with a certificate") ! { assert(false) return }
-    assert((con.get("tls:mtls") !? null) == "with a certificate")
+    assert((con.get("tls:mtls") ! null) == "with a certificate")
     con.del("tls:mtls") ! { assert(false) return }
 
     // An encrypted key with its password

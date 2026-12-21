@@ -72,7 +72,7 @@ fn redis_serve_one(server: atomic net.UnixServer) Array[String] {
         let cmd = reader.read_command()
         if !isset(cmd) || cmd.length == 0 : break
         seen.append(cmd.join(" "))
-        let op = cmd.get(0) !? ""
+        let op = cmd.get(0) ! ""
         if op == "HELLO" {
             io.write_all(peer, "%2\r\n+server\r\n+fake-unix\r\n+proto\r\n:3\r\n") ! break
         } else if op == "AUTH" || op == "SELECT" {
@@ -80,7 +80,7 @@ fn redis_serve_one(server: atomic net.UnixServer) Array[String] {
         } else if op == "PING" {
             io.write_all(peer, "+PONG\r\n") ! break
         } else if op == "ECHO" {
-            let msg = cmd.get(1) !? ""
+            let msg = cmd.get(1) ! ""
             io.write_all(peer, "$" + msg.length + "\r\n" + msg + "\r\n") ! break
         } else if op == "QUIT" {
             io.write_all(peer, "+OK\r\n") _
@@ -148,11 +148,11 @@ test "Unix domain socket" {
     c1.close()
     let seen1 = await t1
     assert(seen1.length == 5)
-    assert((seen1.get(0) !? "") == "AUTH secret")
-    assert((seen1.get(1) !? "") == "SELECT 2")
-    assert((seen1.get(2) !? "") == "PING")
-    assert((seen1.get(3) !? "") == "ECHO hello-unix")
-    assert((seen1.get(4) !? "") == "QUIT")
+    assert((seen1.get(0) ! "") == "AUTH secret")
+    assert((seen1.get(1) ! "") == "SELECT 2")
+    assert((seen1.get(2) ! "") == "PING")
+    assert((seen1.get(3) ! "") == "ECHO hello-unix")
+    assert((seen1.get(4) ! "") == "QUIT")
 
     // 2. connect_url with unix://user:pass@/path?db=3&protocol=3 (RESP3)
     let t2 = co fn() Array[String] {
@@ -161,13 +161,13 @@ test "Unix domain socket" {
     let c2 = redis.connect_url("unix://alice:secret@" + sock_path + "?db=3&protocol=3") ! { println(E.message) assert(false) return }
     assert(c2.protocol == 3)
     assert(c2.db == 3)
-    assert((c2.server_info.get("server") !? "") == "fake-unix")
+    assert((c2.server_info.get("server") ! "") == "fake-unix")
     assert(c2.ping())
     c2.close()
     let seen2 = await t2
-    assert((seen2.get(0) !? "") == "HELLO 3 AUTH alice secret")
-    assert((seen2.get(1) !? "") == "SELECT 3")
-    assert((seen2.get(2) !? "") == "PING")
+    assert((seen2.get(0) ! "") == "HELLO 3 AUTH alice secret")
+    assert((seen2.get(1) ! "") == "SELECT 3")
+    assert((seen2.get(2) ! "") == "PING")
 
     // 3. connect_url with unix:///path?db=1&password=secret
     let t3 = co fn() Array[String] {
@@ -178,8 +178,8 @@ test "Unix domain socket" {
     assert(c3.ping())
     c3.close()
     let seen3 = await t3
-    assert((seen3.get(0) !? "") == "AUTH secret")
-    assert((seen3.get(1) !? "") == "SELECT 1")
+    assert((seen3.get(0) ! "") == "AUTH secret")
+    assert((seen3.get(1) ! "") == "SELECT 1")
 
     // 4. connect() with host starting with "/"
     let t4 = co fn() Array[String] {
@@ -207,10 +207,10 @@ test "Unix domain socket" {
     pool.close_idle()
     assert(pool.size == 0)
     let seen5 = await t5
-    assert((seen5.get(0) !? "") == "HELLO 3")
-    assert((seen5.get(1) !? "") == "PING")
-    assert((seen5.get(2) !? "") == "PING")
-    assert((seen5.get(3) !? "") == "QUIT")
+    assert((seen5.get(0) ! "") == "HELLO 3")
+    assert((seen5.get(1) ! "") == "PING")
+    assert((seen5.get(2) ! "") == "PING")
+    assert((seen5.get(3) ! "") == "QUIT")
 
     // 6. Missing socket fails cleanly with .connect
     let missing = false

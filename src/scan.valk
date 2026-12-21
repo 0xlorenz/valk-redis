@@ -94,10 +94,10 @@ fn scan_args(command: String, key: String, cursor: uint, pattern: String, count:
 
 // A scan reply is the next cursor and the items of this page
 fn scan_cursor(reply: Value) uint {
-    return (reply.get(0) !? Value.null()).to_uint()
+    return (reply.get(0) ! Value.null()).to_uint()
 }
 fn scan_items(reply: Value) Value {
-    return reply.get(1) !? Value.null()
+    return reply.get(1) ! Value.null()
 }
 
 /// Walks the keys of a database, or the members of a set, one page at a time.
@@ -120,7 +120,7 @@ fn scan_items(reply: Value) Value {
     /// Returns the next key or member, or null at the end.
     + fn next() ?String !Error {
         while true {
-            if this.index < this.page.length : return this.page.get(this.index++) !? null
+            if this.index < this.page.length : return this.page.get(this.index++) ! null
             if this.started && this.cursor == 0 {
                 this.con = this.rest.pop_first() ! return null
                 this.started = false
@@ -160,7 +160,7 @@ fn scan_items(reply: Value) Value {
     /// Returns the next field and value, or null at the end.
     + fn next() ?HashField !Error {
         while true {
-            if this.index < this.page.length : return this.page.get(this.index++) !? null
+            if this.index < this.page.length : return this.page.get(this.index++) ! null
             if this.started && this.cursor == 0 : return null
             let reply = this.con.run(scan_args("HSCAN", this.key, this.cursor, this.pattern, this.count)) !>
             this.cursor = scan_cursor(reply)
@@ -168,8 +168,8 @@ fn scan_items(reply: Value) Value {
             let next_page = Array[HashField].new(items.length / 2)
             let i: uint = 0
             while i + 1 < items.length {
-                let f = (items.get(i) !? Value.null()).to_string()
-                let v = (items.get(i + 1) !? Value.null()).to_string()
+                let f = (items.get(i) ! Value.null()).to_string()
+                let v = (items.get(i + 1) ! Value.null()).to_string()
                 next_page.append(HashField { field: f, value: v })
                 i += 2
             }
@@ -204,7 +204,7 @@ fn scan_items(reply: Value) Value {
     /// Returns the next member and score, or null at the end.
     + fn next() ?ScoredMember !Error {
         while true {
-            if this.index < this.page.length : return this.page.get(this.index++) !? null
+            if this.index < this.page.length : return this.page.get(this.index++) ! null
             if this.started && this.cursor == 0 : return null
             let reply = this.con.run(scan_args("ZSCAN", this.key, this.cursor, this.pattern, this.count)) !>
             this.cursor = scan_cursor(reply)

@@ -26,7 +26,7 @@
     let i = start
     let end = start + length
     while i < end {
-        crc = ((crc << 8) ^ (table.get(((crc >> 8) ^ key[i]) & 0xff) !? 0)) & 0xffff
+        crc = ((crc << 8) ^ (table.get(((crc >> 8) ^ key[i]) & 0xff) ! 0)) & 0xffff
         i++
     }
     return crc % SLOT_COUNT
@@ -110,8 +110,8 @@ fn add_commands(map: Map[uint], kind: uint, names: String) {
 // whether the command only reads. Keys in different slots throw `cluster` with `CROSSSLOT`.
 fn command_slot(args: Array[String]) (int, bool) !Error {
     if args.length == 0 : throw .server("No command was given", "")
-    let name = (args.get(0) !? "").upper()
-    let spec = COMMAND_KEYS.get(name) !? KEYS_FIRST
+    let name = (args.get(0) ! "").upper()
+    let spec = COMMAND_KEYS.get(name) ! KEYS_FIRST
     let read = (spec & READ_ONLY) != 0
     let kind = spec & 15
     let count = args.length
@@ -134,12 +134,12 @@ fn command_slot(args: Array[String]) (int, bool) !Error {
         first = 2
     } else if kind == KEYS_COUNT_AT_2 || kind == KEYS_COUNT_AT_1 || kind == KEYS_DEST_COUNT {
         let at: uint = kind == KEYS_COUNT_AT_1 ? 1 : 2
-        let keys = (args.get(at) !? "0").to_uint() !? 0
+        let keys = (args.get(at) ! "0").to_uint() ! 0
         first = at + 1
-        end = first.checked_add(keys) !? count
+        end = first.checked_add(keys) ! count
         if kind == KEYS_DEST_COUNT {
             // The destination key counts too
-            let slot = key_slot(args.get(1) !? "")
+            let slot = key_slot(args.get(1) ! "")
             if end > count : end = count
             check_same_slot(args, first, end, 1, slot) !>
             return (slot.to(int), read)
@@ -148,7 +148,7 @@ fn command_slot(args: Array[String]) (int, bool) !Error {
         first = 0
         let i: uint = 1
         while i < count {
-            if (args.get(i) !? "").upper() == "STREAMS" {
+            if (args.get(i) ! "").upper() == "STREAMS" {
                 first = i + 1
                 break
             }
@@ -160,7 +160,7 @@ fn command_slot(args: Array[String]) (int, bool) !Error {
 
     if end > count : end = count
     if first >= end : return (-1, read)
-    let slot = key_slot(args.get(first) !? "")
+    let slot = key_slot(args.get(first) ! "")
     check_same_slot(args, first + step, end, step, slot) !>
     return (slot.to(int), read)
 }
@@ -168,7 +168,7 @@ fn command_slot(args: Array[String]) (int, bool) !Error {
 fn check_same_slot(args: Array[String], from: uint, end: uint, step: uint, slot: uint) !Error {
     let i = from
     while i < end {
-        if key_slot(args.get(i) !? "") != slot : throw_cross_slot()
+        if key_slot(args.get(i) ! "") != slot : throw_cross_slot()
         i += step
     }
 }

@@ -120,23 +120,23 @@ extend Connection {
     // Turns a push or array reply into a message, or reads it as a subscription confirmation
     fn handle_message(value: Value) ?Message {
         if !value.is_array() : return null
-        let kind = (value.get(0) !? Value.null()).to_string()
+        let kind = (value.get(0) ! Value.null()).to_string()
         if kind == "message" || kind == "smessage" {
             return Message {
                 kind: kind
-                channel: (value.get(1) !? Value.null()).to_string()
-                data: (value.get(2) !? Value.null()).to_string()
+                channel: (value.get(1) ! Value.null()).to_string()
+                data: (value.get(2) ! Value.null()).to_string()
             }
         }
         if kind == "pmessage" {
             return Message {
                 kind: kind
-                pattern: (value.get(1) !? Value.null()).to_string()
-                channel: (value.get(2) !? Value.null()).to_string()
-                data: (value.get(3) !? Value.null()).to_string()
+                pattern: (value.get(1) ! Value.null()).to_string()
+                channel: (value.get(2) ! Value.null()).to_string()
+                data: (value.get(3) ! Value.null()).to_string()
             }
         }
-        let target = value.get(1) !? Value.null()
+        let target = value.get(1) ! Value.null()
         if kind == "subscribe" {
             if !target.is_null() : this.subscribed_channels.set(target.to_string(), true)
             this.update_subscriptions()
@@ -193,7 +193,7 @@ extend Connection {
         while seen < expected {
             let value = this.read_value(0) !>
             if value.type == TYPE.error : throw_reply_error(value)
-            let kind = value.is_array() ? (value.get(0) !? Value.null()).to_string() : ""
+            let kind = value.is_array() ? (value.get(0) ! Value.null()).to_string() : ""
             let message = this.handle_message(value)
             if isset(message) {
                 // A message published before the confirmation arrived

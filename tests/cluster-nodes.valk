@@ -15,8 +15,8 @@ fn connect_cluster() redis.Cluster !redis.Error {
 }
 
 fn node_con(address: String) redis.Connection !redis.Error {
-    let colon = address.index_of_byte(':') !? 0
-    let port = (address.range(colon + 1, address.length - colon - 1).to_uint() !? 0).to(u32)
+    let colon = address.index_of_byte(':') ! 0
+    let port = (address.range(colon + 1, address.length - colon - 1).to_uint() ! 0).to(u32)
     return redis.connect("127.0.0.1", port) !>
 }
 
@@ -62,7 +62,7 @@ fn finish_migration(slot: uint, from: String, to: String) !redis.Error {
     while i < CLUSTER_NODES {
         let con = redis.connect("127.0.0.1", (CLUSTER_FIRST_PORT + i).to(u32)) !>
         let role = con.run(.{ "ROLE" }) !>
-        if (role.get(0) !? redis.Value.null()).to_string() == "master" {
+        if (role.get(0) ! redis.Value.null()).to_string() == "master" {
             con.run(.{ "CLUSTER", "SETSLOT", slot, "NODE", id }) !>
         }
         con.close()
@@ -71,8 +71,8 @@ fn finish_migration(slot: uint, from: String, to: String) !redis.Error {
 }
 
 fn split(address: String) (String, uint) {
-    let colon = address.index_of_byte(':') !? 0
-    return (address.range(0, colon), address.range(colon + 1, address.length - colon - 1).to_uint() !? 0)
+    let colon = address.index_of_byte(':') ! 0
+    return (address.range(0, colon), address.range(colon + 1, address.length - colon - 1).to_uint() ! 0)
 }
 
 // Another primary than `address`
@@ -111,7 +111,7 @@ test "Cluster routes every key to its node" {
         used.set(address, true)
         // The key is on that node itself
         let con = node_con(address) ! { assert(false) return }
-        assert((con.get(key) !? null) == "v%{i}")
+        assert((con.get(key) ! null) == "v%{i}")
         con.close()
         i++
     }
@@ -119,22 +119,22 @@ test "Cluster routes every key to its node" {
 
     i = 0
     while i < 60 {
-        assert((cluster.get("valk-test:route:%{i}") !? null) == "v%{i}")
+        assert((cluster.get("valk-test:route:%{i}") ! null) == "v%{i}")
         i++
     }
 
     // Typed methods of every kind
     cluster.hset("valk-test:hash", "a", "1") ! { assert(false) return }
-    assert((cluster.hget("valk-test:hash", "a") !? null) == "1")
+    assert((cluster.hget("valk-test:hash", "a") ! null) == "1")
     cluster.rpush("valk-test:list", "x") ! { assert(false) return }
-    assert((cluster.lpop("valk-test:list") !? null) == "x")
-    assert((cluster.incr("valk-test:counter") !? 0) > 0)
+    assert((cluster.lpop("valk-test:list") ! null) == "x")
+    assert((cluster.incr("valk-test:counter") ! 0) > 0)
 
     let keys = cluster.keys("valk-test:route:*") ! { assert(false) return }
     assert(keys.length == 60)
     let scanned = cluster.scan_iter("valk-test:route:*").all() ! { assert(false) return }
     assert(scanned.unique().length == 60)
-    assert((cluster.dbsize() !? 0) >= 60)
+    assert((cluster.dbsize() ! 0) >= 60)
 
     i = 0
     while i < 60 {
@@ -152,7 +152,7 @@ test "Cluster over RESP3" {
     defer cluster.close()
     cluster.hset_many("valk-test:resp3", .{ "a" => "1", "b" => "2" }) ! { assert(false) return }
     let fields = cluster.hgetall("valk-test:resp3") ! { assert(false) return }
-    assert((fields.get("b") !? "") == "2")
+    assert((fields.get("b") ! "") == "2")
     cluster.del("valk-test:resp3") _
 }
 
@@ -163,9 +163,9 @@ test "Cluster keys of one command share a slot" {
     // A hash tag puts them together
     cluster.mset(.{ "{valk-user:1}:name" => "Ada", "{valk-user:1}:role" => "admin" }) ! { println(E.message) assert(false) return }
     let values = cluster.mget(.{ "{valk-user:1}:name", "{valk-user:1}:role" }) ! { assert(false) return }
-    assert((values.get(0) !? null) == "Ada")
-    assert((values.get(1) !? null) == "admin")
-    assert((cluster.del_many(.{ "{valk-user:1}:name", "{valk-user:1}:role" }) !? 0) == 2)
+    assert((values.get(0) ! null) == "Ada")
+    assert((values.get(1) ! null) == "admin")
+    assert((cluster.del_many(.{ "{valk-user:1}:name", "{valk-user:1}:role" }) ! 0) == 2)
 
     // Without one, the client refuses before anything is sent
     cluster.mget(.{ "valk-a", "valk-b" }) ! {
@@ -193,8 +193,8 @@ test "Cluster commands that need one connection" {
         defer cluster.put(con)
         let replies = con.exec() ! { assert(false) return }
         assert(isset(replies))
-        if isset(replies) : assert((replies.get(1) !? redis.Value.null()).to_int() == 2)
-        assert((cluster.get("{valk-tx}:a") !? null) == "2")
+        if isset(replies) : assert((replies.get(1) ! redis.Value.null()).to_int() == 2)
+        assert((cluster.get("{valk-tx}:a") ! null) == "2")
         cluster.del("{valk-tx}:a") _
         return
     }
@@ -207,8 +207,8 @@ test "Cluster scripts and pipelines" {
 
     let script = redis.Script.new("return redis.call('INCRBY', KEYS[1], ARGV[1])")
     cluster.del("valk-test:script") _
-    assert((script.run(cluster, .{ "valk-test:script" }, .{ "5" }) !? redis.Value.null()).to_int() == 5)
-    assert((script.run(cluster, .{ "valk-test:script" }, .{ "5" }) !? redis.Value.null()).to_int() == 10)
+    assert((script.run(cluster, .{ "valk-test:script" }, .{ "5" }) ! redis.Value.null()).to_int() == 5)
+    assert((script.run(cluster, .{ "valk-test:script" }, .{ "5" }) ! redis.Value.null()).to_int() == 10)
     cluster.del("valk-test:script") _
 
     let pipe = cluster.pipeline()
@@ -223,12 +223,12 @@ test "Cluster scripts and pipelines" {
     assert(replies.length == 61)
     i = 0
     while i < 30 {
-        assert((replies.get(i * 2) !? redis.Value.null()).to_string() == "OK")
-        assert((replies.get(i * 2 + 1) !? redis.Value.null()).to_int() == i)
+        assert((replies.get(i * 2) ! redis.Value.null()).to_string() == "OK")
+        assert((replies.get(i * 2 + 1) ! redis.Value.null()).to_int() == i)
         i++
     }
     // One command that cannot run does not hide the others
-    let refused = replies.get(60) !? redis.Value.null()
+    let refused = replies.get(60) ! redis.Value.null()
     assert(refused.is_error())
     assert(refused.code == "CROSSSLOT")
     assert(pipe.count == 0)
@@ -252,9 +252,9 @@ synctest "Cluster follows a slot that moved" {
 
     // Resharded behind the client's back: its first try gets MOVED
     move_slot(slot, owner, other) ! { println(E.message) assert(false) return }
-    assert((cluster.get(key) !? null) == "before")
+    assert((cluster.get(key) ! null) == "before")
     cluster.set(key, "after") ! { assert(false) return }
-    assert((cluster.primary_for(key) !? "") == other)
+    assert((cluster.primary_for(key) ! "") == other)
     // A slot that moved between known primaries needs no new slot map
     assert(cluster.refreshes == refreshes)
 
@@ -264,9 +264,9 @@ synctest "Cluster follows a slot that moved" {
     pipe.add(.{ "GET", key })
     pipe.add(.{ "SET", key, "piped" })
     let replies = pipe.exec() ! { assert(false) return }
-    assert((replies.get(0) !? redis.Value.null()).to_string() == "after")
-    assert((replies.get(1) !? redis.Value.null()).to_string() == "OK")
-    assert((cluster.primary_for(key) !? "") == owner)
+    assert((replies.get(0) ! redis.Value.null()).to_string() == "after")
+    assert((replies.get(1) ! redis.Value.null()).to_string() == "OK")
+    assert((cluster.primary_for(key) ! "") == owner)
 
     cluster.del(key) _
 }
@@ -284,15 +284,15 @@ synctest "Cluster follows ASK while a slot migrates" {
 
     start_migration(slot, owner, other) ! { println(E.message) assert(false) return }
     // A key the old node still has is served there
-    assert((cluster.get(old_key) !? null) == "here")
+    assert((cluster.get(old_key) ! null) == "here")
     // A new key goes to the importing node, through ASK
     cluster.set(new_key, "there") ! { println(E.message) assert(false) return }
-    assert((cluster.get(new_key) !? null) == "there")
+    assert((cluster.get(new_key) ! null) == "there")
     // ASK does not change the slot map
-    assert((cluster.primary_for(old_key) !? "") == owner)
+    assert((cluster.primary_for(old_key) ! "") == owner)
     let target = node_con(other) ! { assert(false) return }
     target.run(.{ "ASKING" }) _
-    assert((target.get(new_key) !? null) == "there")
+    assert((target.get(new_key) ! null) == "there")
     target.close()
 
     // Both keys in one command while they are on two nodes: TRYAGAIN, retried and then reported
@@ -308,9 +308,9 @@ synctest "Cluster follows ASK while a slot migrates" {
 
     finish_migration(slot, owner, other) ! { println(E.message) assert(false) return }
     let values = cluster.mget(.{ old_key, new_key }) ! { println(E.message) assert(false) return }
-    assert((values.get(0) !? null) == "here")
-    assert((values.get(1) !? null) == "there")
-    assert((cluster.primary_for(old_key) !? "") == other)
+    assert((values.get(0) ! null) == "here")
+    assert((values.get(1) ! null) == "there")
+    assert((cluster.primary_for(old_key) ! "") == other)
 
     move_slot(slot, other, owner) ! { println(E.message) assert(false) return }
     cluster.del_many(.{ old_key, new_key }) _
@@ -328,7 +328,7 @@ synctest "Cluster survives lost connections" {
     con.run(.{ "CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes" }) ! { assert(false) return }
     con.close()
 
-    assert((cluster.get(key) !? null) == "kept")
+    assert((cluster.get(key) ! null) == "kept")
     cluster.del(key) _
 }
 
@@ -344,7 +344,7 @@ test "Cluster reads from replicas" {
     let value: ?String = null
     let tries = 0
     while tries++ < 50 {
-        value = cluster.get(key) !? null
+        value = cluster.get(key) ! null
         if isset(value) : break
         time.sleep_ms(20)
     }
@@ -355,8 +355,8 @@ test "Cluster reads from replicas" {
     let i: uint = 0
     while i < CLUSTER_NODES {
         let con = redis.connect("127.0.0.1", (CLUSTER_FIRST_PORT + i).to(u32)) ! { assert(false) return }
-        let role = (con.run(.{ "ROLE" }) !? redis.Value.null()).get(0) !? redis.Value.null()
-        let clients = (con.run(.{ "CLIENT", "LIST" }) !? redis.Value.null()).to_string()
+        let role = (con.run(.{ "ROLE" }) ! redis.Value.null()).get(0) ! redis.Value.null()
+        let clients = (con.run(.{ "CLIENT", "LIST" }) ! redis.Value.null()).to_string()
         if role.to_string() == "slave" && clients.contains("flags=r ") : found = true
         con.close()
         i++
@@ -381,7 +381,7 @@ synctest "Cluster recovers from a failover" {
         let port = CLUSTER_FIRST_PORT + i
         let con = redis.connect("127.0.0.1", port.to(u32)) ! { assert(false) return }
         let role = con.run(.{ "ROLE" }) ! { assert(false) return }
-        if (role.get(0) !? redis.Value.null()).to_string() == "slave" && (role.get(1) !? redis.Value.null()).to_string() == host && (role.get(2) !? redis.Value.null()).to_uint() == owner_port {
+        if (role.get(0) ! redis.Value.null()).to_string() == "slave" && (role.get(1) ! redis.Value.null()).to_string() == host && (role.get(2) ! redis.Value.null()).to_uint() == owner_port {
             replica = "127.0.0.1:%{port}"
             if !take_over(con, key) : assert(false)
         }
@@ -392,8 +392,8 @@ synctest "Cluster recovers from a failover" {
 
     // The old primary answers MOVED; the client finds the new one
     cluster.set(key, "after") ! { println(E.message) assert(false) return }
-    assert((cluster.get(key) !? null) == "after")
-    assert((cluster.primary_for(key) !? "") == replica)
+    assert((cluster.get(key) ! null) == "after")
+    assert((cluster.primary_for(key) ! "") == replica)
     assert(cluster.primaries().length == 3)
     // A primary it did not know made it read the slot map again
     assert(cluster.refreshes > refreshes)
@@ -408,15 +408,15 @@ fn take_over(con: redis.Connection, key: String) bool {
     while attempt++ < 3 {
         let tries = 0
         while tries++ < 100 {
-            let role = con.run(.{ "ROLE" }) !? redis.Value.null()
-            if (role.get(3) !? redis.Value.null()).to_string() == "connected" && (con.get(key) !? null) == "before" : break
+            let role = con.run(.{ "ROLE" }) ! redis.Value.null()
+            if (role.get(3) ! redis.Value.null()).to_string() == "connected" && (con.get(key) ! null) == "before" : break
             time.sleep_ms(50)
         }
         con.run(.{ "CLUSTER", "FAILOVER" }) ! return false
         let waited = 0
         while waited++ < 120 {
-            let role = con.run(.{ "ROLE" }) !? redis.Value.null()
-            if (role.get(0) !? redis.Value.null()).to_string() == "master" : return true
+            let role = con.run(.{ "ROLE" }) ! redis.Value.null()
+            if (role.get(0) ! redis.Value.null()).to_string() == "master" : return true
             time.sleep_ms(50)
         }
     }

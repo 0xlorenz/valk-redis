@@ -207,7 +207,7 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
         if reply.to_string() == "PONG" : return true
         // RESP2 subscribed connections reply to PING with ["pong", ""]
         if reply.is_array() {
-            let first = (reply.get(0) !? Value.null()).to_string()
+            let first = (reply.get(0) ! Value.null()).to_string()
             if first.equals_ignore_ascii_case("pong") : return true
         }
         return false
@@ -877,13 +877,13 @@ fn is_valid_big_number(text: String) bool {
 
 fn is_pubsub_message(value: Value) bool {
     if !value.is_array() : return false
-    let kind = (value.get(0) !? Value.null()).to_string()
+    let kind = (value.get(0) ! Value.null()).to_string()
     return kind == "message" || kind == "pmessage" || kind == "smessage"
 }
 
 // The first word of an error reply is its code, such as WRONGTYPE
 fn first_word(text: String) String {
-    let space = text.index_of_byte(' ') !? text.length
+    let space = text.index_of_byte(' ') ! text.length
     return text.range(0, space)
 }
 
@@ -895,10 +895,10 @@ fn throw_reply_error(reply: Value) !Error $throw {
     if code == "MOVED" || code == "ASK" {
         // MOVED 3999 127.0.0.1:6381
         let node = text
-        let space = text.index_of_byte(' ') !? 0
+        let space = text.index_of_byte(' ') ! 0
         if space > 0 {
             let rest = text.range(space + 1, text.length - space - 1)
-            let second = rest.index_of_byte(' ') !? 0
+            let second = rest.index_of_byte(' ') ! 0
             if second > 0 : node = rest.range(second + 1, rest.length - second - 1)
         }
         let moving = code == "ASK" ? " while its slot is moving" : ""

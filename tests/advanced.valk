@@ -12,8 +12,8 @@ test "Pipeline" {
     pipe.add(.{ "GET", "pipe:n" })
     let replies = pipe.exec() ! { println(E.message) assert(false) return }
     assert(replies.length == 4)
-    assert((replies.get(1) !? redis.Value.null()).to_int() == 2)
-    assert((replies.get(3) !? redis.Value.null()).to_string() == "3")
+    assert((replies.get(1) ! redis.Value.null()).to_int() == 2)
+    assert((replies.get(3) ! redis.Value.null()).to_string() == "3")
     assert(pipe.count == 0)
 
     // A failing command does not hide the others
@@ -22,11 +22,11 @@ test "Pipeline" {
     pipe.add(.{ "GET", "pipe:n" })
     let mixed = pipe.exec() ! { assert(false) return }
     assert(mixed.length == 3)
-    assert((mixed.get(1) !? redis.Value.null()).is_error())
-    assert((mixed.get(2) !? redis.Value.null()).to_int() == 4)
+    assert((mixed.get(1) ! redis.Value.null()).is_error())
+    assert((mixed.get(2) ! redis.Value.null()).to_int() == 4)
 
     // The connection keeps working afterwards
-    assert((con.get("pipe:n") !? null) == "4")
+    assert((con.get("pipe:n") ! null) == "4")
     con.del("pipe:n") ! { assert(false) return }
 }
 
@@ -42,15 +42,15 @@ test "Transactions" {
     assert(isset(replies))
     if isset(replies) {
         assert(replies.length == 2)
-        assert((replies.get(1) !? redis.Value.null()).to_int() == 2)
+        assert((replies.get(1) ! redis.Value.null()).to_int() == 2)
     }
-    assert((con.get("tx:a") !? null) == "2")
+    assert((con.get("tx:a") ! null) == "2")
 
     // Discard runs nothing
     con.multi() ! { assert(false) return }
     con.queue(.{ "SET", "tx:b", "x" }) ! { assert(false) return }
     con.discard() ! { assert(false) return }
-    assert(!isset(con.get("tx:b") !? "y"))
+    assert(!isset(con.get("tx:b") ! "y"))
 
     // A watched key that another connection changes cancels the transaction
     let other = connect() ! { assert(false) return }
@@ -61,7 +61,7 @@ test "Transactions" {
     con.queue(.{ "INCR", "tx:a" }) ! { assert(false) return }
     let cancelled = con.exec() ! { assert(false) return }
     assert(!isset(cancelled))
-    assert((con.get("tx:a") !? null) == "99")
+    assert((con.get("tx:a") ! null) == "99")
 
     con.del("tx:a") ! { assert(false) return }
 }
@@ -76,15 +76,15 @@ test "Scripts" {
 
     let echo = con.eval("return {KEYS[1], ARGV[1]}", .{ "script:key" }, .{ "hello" }) ! { assert(false) return }
     assert(echo.count == 2)
-    assert((echo.get(0) !? redis.Value.null()).to_string() == "script:key")
-    assert((echo.get(1) !? redis.Value.null()).to_string() == "hello")
+    assert((echo.get(0) ! redis.Value.null()).to_string() == "script:key")
+    assert((echo.get(1) ! redis.Value.null()).to_string() == "hello")
 
     // A Script sends its body once and runs by sha afterwards
     let counter = redis.Script.new("return redis.call('INCR', KEYS[1])")
     assert(counter.sha.length == 40)
     assert((counter.run(con, .{ "script:key" }) ! { println(E.message) assert(false) return }).to_int() == 1)
     assert((counter.run(con, .{ "script:key" }) ! { assert(false) return }).to_int() == 2)
-    assert(con.script_exists(counter.sha) !? false)
+    assert(con.script_exists(counter.sha) ! false)
 
     // An unknown sha is reported as NOSCRIPT
     con.evalsha("0000000000000000000000000000000000000000") ! {
@@ -124,11 +124,11 @@ test "Scanning" {
     // Sets, hashes and sorted sets scan the same way
     con.del_many(.{ "scan:set", "scan:hash", "scan:zset" }) ! { assert(false) return }
     con.sadd_many("scan:set", .{ "a", "b", "c" }) ! { assert(false) return }
-    assert((con.sscan_iter("scan:set").all() !? .{}).length == 3)
+    assert((con.sscan_iter("scan:set").all() ! .{}).length == 3)
     con.hset_many("scan:hash", .{ "f1" => "v1", "f2" => "v2" }) ! { assert(false) return }
     let _, fields = con.hscan("scan:hash") ! { assert(false) return }
     assert(fields.length == 2)
-    assert((fields.get("f2") !? "") == "v2")
+    assert((fields.get("f2") ! "") == "v2")
     con.zadd("scan:zset", 1.5, "m") ! { assert(false) return }
     let _, members = con.zscan("scan:zset") ! { assert(false) return }
     assert(members.length == 1)
@@ -151,7 +151,7 @@ test "Large values" {
     assert(value.length == 2 * 1024 * 1024)
 
     con.set("large:value", value) ! { println(E.message) assert(false) return }
-    assert((con.strlen("large:value") !? 0) == value.length)
+    assert((con.strlen("large:value") ! 0) == value.length)
     let back = con.get("large:value") ! { println(E.message) assert(false) return }
     assert(isset(back))
     if isset(back) : assert(back == value)
@@ -164,14 +164,14 @@ test "Large values" {
     con.rpush_many("large:list", items) ! { assert(false) return }
     let all = con.lrange("large:list") ! { assert(false) return }
     assert(all.length == 5000)
-    assert((all.get(4999) !? "") == (items.get(4999) !? "x"))
+    assert((all.get(4999) ! "") == (items.get(4999) ! "x"))
 
     let pipe = con.pipeline()
     let p: uint = 0
     while p++ < 1000 : pipe.add(.{ "GET", "large:value" })
     let replies = pipe.exec() ! { assert(false) return }
     assert(replies.length == 1000)
-    assert((replies.get(999) !? redis.Value.null()).to_string().length == value.length)
+    assert((replies.get(999) ! redis.Value.null()).to_string().length == value.length)
 
     con.del_many(.{ "large:value", "large:list" }) ! { assert(false) return }
 }

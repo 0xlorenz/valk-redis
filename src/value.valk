@@ -121,7 +121,7 @@ use valk.json
         if type == TYPE.float : return this.float_value.to(int)
         if type == TYPE.bool : return this.bool_value ? 1 : 0
         if type == TYPE.string || type == TYPE.big_number || type == TYPE.verbatim {
-            return this.string_value.to_int() !? (this.string_value.to_float() !? 0).to(int)
+            return this.string_value.to_int() ! (this.string_value.to_float() ! 0).to(int)
         }
         return 0
     }
@@ -138,7 +138,7 @@ use valk.json
         if type == TYPE.int : return this.int_value
         if type == TYPE.bool : return this.bool_value ? 1 : 0
         if type == TYPE.string || type == TYPE.big_number || type == TYPE.verbatim {
-            return this.string_value.to_float() !? 0
+            return this.string_value.to_float() ! 0
         }
         return 0
     }
@@ -203,8 +203,8 @@ use valk.json
         if !isset(items) : return out
         let i: uint = 0
         while i + 1 < items.length {
-            let key = items.get(i) !? Value.null()
-            let value = items.get(i + 1) !? Value.null()
+            let key = items.get(i) ! Value.null()
+            let value = items.get(i + 1) ! Value.null()
             out.set(key.to_string(), value)
             i += 2
         }
@@ -217,8 +217,8 @@ use valk.json
         if !isset(items) : return out
         let i: uint = 0
         while i + 1 < items.length {
-            let key = items.get(i) !? Value.null()
-            let value = items.get(i + 1) !? Value.null()
+            let key = items.get(i) ! Value.null()
+            let value = items.get(i + 1) ! Value.null()
             out.set(key.to_string(), value.to_string())
             i += 2
         }
@@ -232,6 +232,6 @@ use valk.json
         if type == TYPE.float : return json.new_float(this.float_value)
         if type == TYPE.bool : return json.new_bool(this.bool_value)
         if type == TYPE.null : return json.new_null()
-        return json.decode(this.to_string()) !? json.new_null()
+        return json.decode(this.to_string()) ! json.new_null()
     }
 }

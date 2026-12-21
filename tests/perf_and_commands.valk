@@ -34,17 +34,17 @@ test "High-performance byte-slice, buffer-reusing, and streaming APIs" {
     assert(raw_err.is_error())
 
     // set_bytes / get_bytes
-    assert(con.set_bytes("perf:b", "hello\x00world", 60) !? false)
+    assert(con.set_bytes("perf:b", "hello\x00world", 60) ! false)
     let got = con.get_bytes("perf:b") ! { assert(false) return }
     assert(isset(got) && got == "hello\x00world")
     assert(!isset(con.get_bytes("perf:missing") ! { assert(false) return }))
 
     // get_into reusing a ByteBuffer across multiple calls
     let reuse = ByteBuffer.new(64)
-    assert(con.get_into("perf:b", reuse) !? false)
+    assert(con.get_into("perf:b", reuse) ! false)
     assert(reuse == "hello\x00world")
     reuse.clear()
-    assert(!(con.get_into("perf:missing", reuse) !? true))
+    assert(!(con.get_into("perf:missing", reuse) ! true))
     assert(reuse.length == 0)
 
     // get_in into fixed stack buffer
@@ -72,7 +72,7 @@ test "High-performance byte-slice, buffer-reusing, and streaming APIs" {
         i++
     }
     let reader = payload.reader()
-    assert(con.set_stream("perf:stream", reader, payload.length, 60) !? false)
+    assert(con.set_stream("perf:stream", reader, payload.length, 60) ! false)
     let streamed_out = ByteBuffer.new()
     let streamed_len = con.get_stream("perf:stream", streamed_out) ! { assert(false) return }
     assert(isset(streamed_len) && streamed_len == payload.length)
@@ -92,17 +92,17 @@ test "High-performance byte-slice, buffer-reusing, and streaming APIs" {
         .ping()
     let replies = pipe.exec() ! { assert(false) return }
     assert(replies.length == 9)
-    assert((replies.get(5) !? redis.Value.null()).to_int() == 13)
-    assert((replies.get(7) !? redis.Value.null()).to_string() == "val")
-    assert((replies.get(8) !? redis.Value.null()).to_string() == "PONG")
+    assert((replies.get(5) ! redis.Value.null()).to_int() == 13)
+    assert((replies.get(7) ! redis.Value.null()).to_string() == "val")
+    assert((replies.get(8) ! redis.Value.null()).to_string() == "PONG")
 
     // exec_discard() drains replies without allocating Value arrays
     let dpipe = con.pipeline()
     dpipe.set("perf:d1", "a").set("perf:d2", "b").hset("perf:dh", "f", "v").lpush("perf:dl", "x").sadd("perf:ds", "m").zadd("perf:dz", 1.5, "m")
     dpipe.exec_discard() ! { assert(false) return }
-    assert((con.get("perf:d1") !? null) == "a")
-    assert((con.hget("perf:dh", "f") !? null) == "v")
-    assert((con.lpop("perf:dl") !? null) == "x")
+    assert((con.get("perf:d1") ! null) == "a")
+    assert((con.hget("perf:dh", "f") ! null) == "v")
+    assert((con.lpop("perf:dl") ! null) == "x")
 
     con.del_many(.{ "perf:rb", "perf:b", "perf:stream", "perf:p1", "perf:p2", "perf:d1", "perf:d2", "perf:dh", "perf:dl", "perf:ds", "perf:dz" }) ! { assert(false) return }
 
@@ -151,7 +151,7 @@ test "Pub/sub mixed unsubscribe, RESP2 ping while subscribed, and sharded pub/su
     // Sharded pub/sub (Redis 7+)
     listener.ssubscribe(.{ "shard:chan" }) ! { println(E.message) assert(false) return }
     assert(listener.subscriptions == 1)
-    assert((publisher.spublish("shard:chan", "sharded-hello") !? 0) == 1)
+    assert((publisher.spublish("shard:chan", "sharded-hello") ! 0) == 1)
     let smsg = listener.next_message(2000) ! { assert(false) return }
     assert(isset(smsg) && smsg.kind == "smessage" && smsg.channel == "shard:chan" && smsg.data == "sharded-hello")
     listener.sunsubscribe() ! { assert(false) return }
@@ -169,7 +169,7 @@ test "Pool safety, dirty state eviction, client_name, with, and close" {
         write_timeout_ms: 5000
     }) ! { println(E.message) assert(false) return }
     defer named.close()
-    assert((named.run(.{ "CLIENT", "GETNAME" }) !? redis.Value.null()).to_string() == "valk-redis-test-client")
+    assert((named.run(.{ "CLIENT", "GETNAME" }) ! redis.Value.null()).to_string() == "valk-redis-test-client")
 
     // Pool rejects dirty connections (open MULTI, changed DB, abandoned Pipeline, double-put)
     let pool = redis.Pool.new(test_config(), 4, 4)
@@ -197,7 +197,7 @@ test "Pool safety, dirty state eviction, client_name, with, and close" {
     assert(c3.closed)
     assert(pool.size == 0)
     // Verify the abandoned SET was never sent to Redis!
-    assert(!(named.exists("pool:abandoned_should_not_exist") !? true))
+    assert(!(named.exists("pool:abandoned_should_not_exist") ! true))
 
     // 4. Double-put is a safe no-op
     let c4 = pool.get() ! { assert(false) return }
@@ -249,34 +249,34 @@ test "New Redis commands across keys, lists, sets, zsets, streams, and scan iter
 
     // Keys/Strings: unlink, unlink_many, getex, pexpire_at, msetnx, expire NX/XX/GT/LT
     con.del_many(.{ "cmd:k1", "cmd:k2", "cmd:k3", "cmd:ex" }) _
-    assert(con.msetnx(.{ "cmd:k1" => "v1", "cmd:k2" => "v2" }) !? false)
-    assert(!(con.msetnx(.{ "cmd:k2" => "v2b", "cmd:k3" => "v3" }) !? true))
-    assert(!(con.exists("cmd:k3") !? true))
-    assert(con.unlink("cmd:k1") !? false)
-    assert((con.unlink_many(.{ "cmd:k2", "cmd:missing" }) !? 0) == 1)
+    assert(con.msetnx(.{ "cmd:k1" => "v1", "cmd:k2" => "v2" }) ! false)
+    assert(!(con.msetnx(.{ "cmd:k2" => "v2b", "cmd:k3" => "v3" }) ! true))
+    assert(!(con.exists("cmd:k3") ! true))
+    assert(con.unlink("cmd:k1") ! false)
+    assert((con.unlink_many(.{ "cmd:k2", "cmd:missing" }) ! 0) == 1)
 
     con.set("cmd:ex", "hello") ! { assert(false) return }
-    assert((con.getex("cmd:ex", 60) !? null) == "hello")
-    assert((con.ttl("cmd:ex") !? 0) > 0)
+    assert((con.getex("cmd:ex", 60) ! null) == "hello")
+    assert((con.ttl("cmd:ex") ! 0) > 0)
     // EXPIRE NX fails because TTL already exists; XX succeeds
-    assert(!(con.expire("cmd:ex", 30, true) !? true))
-    assert(con.expire("cmd:ex", 30, false, true) !? false)
-    assert((con.getex("cmd:ex", 0, 0, 0, 0, true) !? null) == "hello")
-    assert((con.ttl("cmd:ex") !? 0) == -1)
-    let future_ms = (con.time() !? 0) * 1000 + 60_000
-    assert(con.pexpire_at("cmd:ex", future_ms) !? false)
-    assert((con.pttl("cmd:ex") !? 0) > 0)
+    assert(!(con.expire("cmd:ex", 30, true) ! true))
+    assert(con.expire("cmd:ex", 30, false, true) ! false)
+    assert((con.getex("cmd:ex", 0, 0, 0, 0, true) ! null) == "hello")
+    assert((con.ttl("cmd:ex") ! 0) == -1)
+    let future_ms = (con.time() ! 0) * 1000 + 60_000
+    assert(con.pexpire_at("cmd:ex", future_ms) ! false)
+    assert((con.pttl("cmd:ex") ! 0) > 0)
     con.del("cmd:ex") _
 
     // Lists: lmove, blmove, lpop_many, rpop_many
     con.del_many(.{ "cmd:l1", "cmd:l2" }) _
     con.rpush_many("cmd:l1", .{ "a", "b", "c", "d" }) ! { assert(false) return }
-    assert((con.lmove("cmd:l1", "cmd:l2", true, false) !? null) == "a")
-    assert((con.blmove("cmd:l1", "cmd:l2", false, true, 1.0) !? null) == "d")
+    assert((con.lmove("cmd:l1", "cmd:l2", true, false) ! null) == "a")
+    assert((con.blmove("cmd:l1", "cmd:l2", false, true, 1.0) ! null) == "d")
     let popped = con.lpop_many("cmd:l1", 2) ! { assert(false) return }
     assert(popped.length == 2)
-    assert((popped.get(0) !? "") == "b")
-    assert((popped.get(1) !? "") == "c")
+    assert((popped.get(0) ! "") == "b")
+    assert((popped.get(1) ! "") == "c")
     let rpopped = con.rpop_many("cmd:l2", 2) ! { assert(false) return }
     assert(rpopped.length == 2)
     con.del_many(.{ "cmd:l1", "cmd:l2" }) _
@@ -286,15 +286,15 @@ test "New Redis commands across keys, lists, sets, zsets, streams, and scan iter
     con.sadd_many("cmd:s1", .{ "a", "b", "c" }) ! { assert(false) return }
     let flags = con.smismember("cmd:s1", .{ "a", "z", "c" }) ! { assert(false) return }
     assert(flags.length == 3)
-    assert((flags.get(0) !? false) == true)
-    assert((flags.get(1) !? true) == false)
-    assert((flags.get(2) !? false) == true)
+    assert((flags.get(0) ! false) == true)
+    assert((flags.get(1) ! true) == false)
+    assert((flags.get(2) ! false) == true)
     let spopped = con.spop_many("cmd:s1", 2) ! { assert(false) return }
     assert(spopped.length == 2)
-    assert((con.sinter(.{}) !? .{ "x" }).length == 0)
-    assert((con.sunion(.{}) !? .{ "x" }).length == 0)
-    assert((con.sdiff(.{}) !? .{ "x" }).length == 0)
-    assert((con.sinterstore("cmd:s1", .{}) !? 9) == 0)
+    assert((con.sinter(.{}) ! .{ "x" }).length == 0)
+    assert((con.sunion(.{}) ! .{ "x" }).length == 0)
+    assert((con.sdiff(.{}) ! .{ "x" }).length == 0)
+    assert((con.sinterstore("cmd:s1", .{}) ! 9) == 0)
     con.del("cmd:s1") _
 
     // Sorted sets: zmscore, zrange_by_score reverse, zunionstore, zinterstore, zpopmin_many, zpopmax_many
@@ -303,18 +303,18 @@ test "New Redis commands across keys, lists, sets, zsets, streams, and scan iter
     con.zadd_many("cmd:z2", .{ "b" => 5, "c" => 15, "d" => 25 }) ! { assert(false) return }
     let scores = con.zmscore("cmd:z1", .{ "a", "missing", "c" }) ! { assert(false) return }
     assert(scores.length == 3)
-    assert((scores.get(0) !? null) == 10)
-    assert(!isset(scores.get(1) !? 1.0))
-    assert((scores.get(2) !? null) == 30)
+    assert((scores.get(0) ! null) == 10)
+    assert(!isset(scores.get(1) ! 1.0))
+    assert((scores.get(2) ! null) == 30)
 
     let rev = con.zrange_by_score("cmd:z1", "10", "30", 0, 0, true) ! { assert(false) return }
-    assert(rev.length == 3 && (rev.get(0) !? "") == "c" && (rev.get(2) !? "") == "a")
+    assert(rev.length == 3 && (rev.get(0) ! "") == "c" && (rev.get(2) ! "") == "a")
     let rev_s = con.zrange_by_score_with_scores("cmd:z1", "10", "30", 0, 2, true) ! { assert(false) return }
     assert(rev_s.length == 2 && (rev_s.get(0) ! { assert(false) return }).member == "c")
 
-    assert((con.zunionstore("cmd:zu", .{ "cmd:z1", "cmd:z2" }, .{ 1.0, 2.0 }, "SUM") !? 0) == 4)
-    assert((con.zscore("cmd:zu", "b") !? 0) == 30)
-    assert((con.zinterstore("cmd:zi", .{ "cmd:z1", "cmd:z2" }) !? 0) == 2)
+    assert((con.zunionstore("cmd:zu", .{ "cmd:z1", "cmd:z2" }, .{ 1.0, 2.0 }, "SUM") ! 0) == 4)
+    assert((con.zscore("cmd:zu", "b") ! 0) == 30)
+    assert((con.zinterstore("cmd:zi", .{ "cmd:z1", "cmd:z2" }) ! 0) == 2)
     let pmin = con.zpopmin_many("cmd:z1", 2) ! { assert(false) return }
     assert(pmin.length == 2 && (pmin.get(0) ! { assert(false) return }).member == "a")
     let pmax = con.zpopmax_many("cmd:z2", 2) ! { assert(false) return }
@@ -323,8 +323,8 @@ test "New Redis commands across keys, lists, sets, zsets, streams, and scan iter
 
     // Streams: xpending_range, xautoclaim, xdel_many, xgroup_delconsumer, xtrim_minid, empty guards
     con.del("cmd:st") _
-    assert((con.xread(.{}) !? .{}).length == 0)
-    assert((con.xreadgroup("g", "c", .{}) !? .{}).length == 0)
+    assert((con.xread(.{}) ! .{}).length == 0)
+    assert((con.xreadgroup("g", "c", .{}) ! .{}).length == 0)
     con.xgroup_create("cmd:st", "grp", "0") ! { assert(false) return }
     let id1 = con.xadd("cmd:st", .{ "k" => "1" }) ! { assert(false) return }
     let id2 = con.xadd("cmd:st", .{ "k" => "2" }) ! { assert(false) return }
@@ -338,17 +338,17 @@ test "New Redis commands across keys, lists, sets, zsets, streams, and scan iter
     let ac = con.xautoclaim("cmd:st", "grp", "c2", 0, "0-0", 10) ! { println(E.message) assert(false) return }
     assert(ac.entries.length == 2)
     assert((ac.entries.get(0) ! { assert(false) return }).id == id1)
-    assert((con.xgroup_delconsumer("cmd:st", "grp", "c1") !? 9) == 0)
-    assert((con.xgroup_delconsumer("cmd:st", "grp", "c2") !? 0) == 2)
-    assert((con.xtrim_minid("cmd:st", id2, false) !? 0) == 1)
-    assert((con.xdel_many("cmd:st", .{ id2, id3 }) !? 0) == 2)
+    assert((con.xgroup_delconsumer("cmd:st", "grp", "c1") ! 9) == 0)
+    assert((con.xgroup_delconsumer("cmd:st", "grp", "c2") ! 0) == 2)
+    assert((con.xtrim_minid("cmd:st", id2, false) ! 0) == 1)
+    assert((con.xdel_many("cmd:st", .{ id2, id3 }) ! 0) == 2)
     con.del("cmd:st") _
 
     // Scan iterators: hscan_iter and zscan_iter
     con.del_many(.{ "cmd:hscan", "cmd:zscan" }) _
     con.hset_many("cmd:hscan", .{ "f1" => "1", "f2" => "2", "f3" => "3" }) ! { assert(false) return }
     let hmap = con.hscan_iter("cmd:hscan", "f*", 2).all() ! { assert(false) return }
-    assert(hmap.length == 3 && (hmap.get("f2") !? "") == "2")
+    assert(hmap.length == 3 && (hmap.get("f2") ! "") == "2")
 
     con.zadd_many("cmd:zscan", .{ "m1" => 1, "m2" => 2, "m3" => 3 }) ! { assert(false) return }
     let zitems = con.zscan_iter("cmd:zscan", "m*", 2).all() ! { assert(false) return }
@@ -368,7 +368,7 @@ test "Cluster high-perf APIs, BITOP routing, and config propagation" {
     defer cluster.close()
 
     // Byte-slice & streaming APIs on Cluster
-    assert(cluster.set_bytes("cperf:k1", "cluster-bytes", 60) !? false)
+    assert(cluster.set_bytes("cperf:k1", "cluster-bytes", 60) ! false)
     let got = cluster.get_bytes("cperf:k1") ! { assert(false) return }
     assert(isset(got) && got == "cluster-bytes")
     let out = ByteBuffer.new()
@@ -385,7 +385,7 @@ test "Cluster high-perf APIs, BITOP routing, and config propagation" {
         return
     }
     assert(len.to_uint() == 1)
-    assert((cluster.get("{bitop}:dst") !? null) == "\x03")
+    assert((cluster.get("{bitop}:dst") ! null) == "\x03")
     cluster.del_many(.{ "{bitop}:a", "{bitop}:b", "{bitop}:dst" }) _
 
     // BITOP across different slots throws CROSSSLOT before sending

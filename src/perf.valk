@@ -1248,9 +1248,9 @@ extend Cluster {
 
 // Extracts target node address from a `.cluster` redirect error message created by `throw_reply_error`
 fn parse_cluster_error_redirect(message: String, from: String, fallback_slot: uint) (uint, String) {
-    let open = message.index_of_byte('(') !? 0
+    let open = message.index_of_byte('(') ! 0
     if open > 0 {
-        let close = message.index_of_byte(')', open + 1) !? 0
+        let close = message.index_of_byte(')', open + 1) ! 0
         if close > open + 1 {
             let addr = message.range(open + 1, close - open - 1)
             if addr.length > 0 && addr[0] == ':' {

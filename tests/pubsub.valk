@@ -43,7 +43,7 @@ test "Pattern subscriptions" {
 
     listener.psubscribe(.{ "jobs.*" }) ! { assert(false) return }
     assert(listener.subscriptions == 1)
-    assert((publisher.publish("jobs.email", "send") !? 0) == 1)
+    assert((publisher.publish("jobs.email", "send") ! 0) == 1)
 
     let message = listener.next_message(2000) ! { assert(false) return }
     assert(isset(message))

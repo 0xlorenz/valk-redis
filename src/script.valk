@@ -32,7 +32,7 @@ extend Connection {
     /// Returns whether the server has a script with this SHA-1.
     + fn script_exists(sha: String) bool !Error {
         let reply = this.run(.{ "SCRIPT", "EXISTS", sha }) !>
-        return (reply.get(0) !? Value.null()).to_int() > 0
+        return (reply.get(0) ! Value.null()).to_int() > 0
     }
 }
 
