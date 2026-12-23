@@ -448,3 +448,7 @@ Override the compiler with `make vc=/path/to/valk test`.
 - On a cluster: `MULTI`, `WATCH` and subscriptions only through `connection_for`, so a
   transaction cannot span slots; `SELECT` does not exist there; and a command with keys in other
   places than this package knows (most module commands) is routed by its first argument.
+
+## License
+
+[MIT](LICENSE).
