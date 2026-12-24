@@ -6,16 +6,35 @@
     + score: float
 }
 
+/// One member popped by `bzpopmin` or `bzpopmax`, including the key it came from.
++ class PoppedMember {
+    /// The sorted set key the member was popped from.
+    + key: String
+    /// The member.
+    + member: String
+    /// Its score.
+    + score: float
+}
+
 trait ZsetCommands {
 
-    /// Adds a member to a sorted set, or changes its score, and returns whether it is new.
-    + fn zadd(key: String, score: float, member: String) bool !Error {
-        return (this.run(.{ "ZADD", key, score.to_shortest_string(), member }) !>).to_int() > 0
+    /// Adds a member to a sorted set, or changes its score, and returns whether it was added
+    /// (or changed when `ch` is true).
+    ///
+    /// Optional flags: `nx` (add only), `xx` (update only), `gt` (update if new > current, Redis 6.2+),
+    /// `lt` (update if new < current, Redis 6.2+), and `ch` (count changed elements as well as added).
+    + fn zadd(key: String, score: float, member: String, nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false), ch: bool (false)) bool !Error {
+        let args = Array[String]{ "ZADD", key }
+        append_zadd_flags(args, nx, xx, gt, lt, ch)
+        args.append(score.to_shortest_string())
+        args.append(member)
+        return (this.run(args) !>).to_int() > 0
     }
-    /// Adds several members with their scores and returns how many are new.
-    + fn zadd_many(key: String, members: Map[float]) uint !Error {
+    /// Adds several members with their scores and returns how many were added (or changed with `ch`).
+    + fn zadd_many(key: String, members: Map[float], nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false), ch: bool (false)) uint !Error {
         if members.length == 0 : return 0
         let args = Array[String]{ "ZADD", key }
+        append_zadd_flags(args, nx, xx, gt, lt, ch)
         each members as score, member {
             args.append(score.to_shortest_string())
             args.append(member)
@@ -134,6 +153,58 @@ trait ZsetCommands {
     + fn zrem_by_rank(key: String, start: int, stop: int) uint !Error {
         return (this.run(.{ "ZREMRANGEBYRANK", key, start, stop }) !>).to_uint()
     }
+    /// Returns the members in lexicographical range `[min, max]` (when all elements share a score).
+    ///
+    /// Bounds use `-`, `+`, `[value`, or `(value`. Set `reverse: true` for descending order.
+    + fn zrange_by_lex(key: String, min: String ("-"), max: String ("+"), offset: uint (0), count: uint (0), reverse: bool (false)) Array[String] !Error {
+        let args = reverse
+            ? Array[String]{ "ZREVRANGEBYLEX", key, max, min }
+            : Array[String]{ "ZRANGEBYLEX", key, min, max }
+        if count > 0 {
+            args.append("LIMIT")
+            args.append(offset)
+            args.append(count)
+        }
+        return (this.run(args) !>).to_strings()
+    }
+    /// Returns the number of members in lexicographical range `[min, max]`.
+    + fn zlexcount(key: String, min: String ("-"), max: String ("+")) uint !Error {
+        return (this.run(.{ "ZLEXCOUNT", key, min, max }) !>).to_uint()
+    }
+    /// Removes the members in lexicographical range `[min, max]` and returns how many were removed.
+    + fn zrem_by_lex(key: String, min: String, max: String) uint !Error {
+        return (this.run(.{ "ZREMRANGEBYLEX", key, min, max }) !>).to_uint()
+    }
+    /// Stores the result of `ZRANGE` into `destination` and returns the number of stored elements.
+    ///
+    /// With `by_score` or `by_lex`, `min` is always the lower bound and `max` the upper bound
+    /// even when `reverse: true`. Needs Redis 6.2 or newer.
+    + fn zrangestore(destination: String, source: String, min: String, max: String, by_score: bool (false), by_lex: bool (false), reverse: bool (false), offset: uint (0), count: uint (0)) uint !Error {
+        let swap = reverse && (by_score || by_lex)
+        let args = Array[String]{ "ZRANGESTORE", destination, source, swap ? max : min, swap ? min : max }
+        if by_score : args.append("BYSCORE")
+        else if by_lex : args.append("BYLEX")
+        if reverse : args.append("REV")
+        if count > 0 {
+            args.append("LIMIT")
+            args.append(offset)
+            args.append(count)
+        }
+        return (this.run(args) !>).to_uint()
+    }
+    /// Returns a random member from a sorted set, or null when empty. Needs Redis 6.2+.
+    + fn zrandmember(key: String) ?String !Error {
+        return (this.run(.{ "ZRANDMEMBER", key }) !>).to_string_or_null()
+    }
+    /// Returns `count` random members from a sorted set. A negative `count` may repeat members.
+    /// Needs Redis 6.2+.
+    + fn zrandmembers(key: String, count: int) Array[String] !Error {
+        return (this.run(.{ "ZRANDMEMBER", key, count }) !>).to_strings()
+    }
+    /// Returns `count` random members with their scores from a sorted set. Needs Redis 6.2+.
+    + fn zrandmembers_with_scores(key: String, count: int) Array[ScoredMember] !Error {
+        return scored_members(this.run(.{ "ZRANDMEMBER", key, count, "WITHSCORES" }) !>)
+    }
     /// Takes the member with the lowest score off the set, or null when it is empty.
     + fn zpopmin(key: String) ?ScoredMember !Error {
         return first_scored_member(this.run(.{ "ZPOPMIN", key }) !>)
@@ -152,6 +223,38 @@ trait ZsetCommands {
         if count == 0 : return .{}
         return scored_members(this.run(.{ "ZPOPMAX", key, count }) !>)
     }
+    /// Blocking pop of the lowest-scored member from the first non-empty sorted set in `keys`.
+    /// Returns null when `timeout_seconds` elapses (0 waits forever).
+    + fn bzpopmin(keys: Array[String], timeout_seconds: float (0)) ?PoppedMember !Error {
+        return this.blocking_zpop("BZPOPMIN", keys, timeout_seconds) !>
+    }
+    /// Blocking pop of the highest-scored member from the first non-empty sorted set in `keys`.
+    /// Returns null when `timeout_seconds` elapses (0 waits forever).
+    + fn bzpopmax(keys: Array[String], timeout_seconds: float (0)) ?PoppedMember !Error {
+        return this.blocking_zpop("BZPOPMAX", keys, timeout_seconds) !>
+    }
+    /// Returns the union of `keys` without storing it. Needs Redis 6.2 or newer.
+    + fn zunion(keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) Array[String] !Error {
+        return (this.zset_combine_op("ZUNION", keys, weights, aggregate) !>).to_strings()
+    }
+    /// Returns the intersection of `keys` without storing it. Needs Redis 6.2 or newer.
+    + fn zinter(keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) Array[String] !Error {
+        return (this.zset_combine_op("ZINTER", keys, weights, aggregate) !>).to_strings()
+    }
+    /// Returns the difference between the first sorted set and all successive sets. Needs Redis 6.2+.
+    + fn zdiff(keys: Array[String]) Array[String] !Error {
+        if keys.length == 0 : return .{}
+        let args = Array[String]{ "ZDIFF", keys.length }
+        args.append_many(keys)
+        return (this.run(args) !>).to_strings()
+    }
+    /// Stores the difference between the first sorted set and successive sets in `to`. Needs Redis 6.2+.
+    + fn zdiffstore(to: String, keys: Array[String]) uint !Error {
+        if keys.length == 0 : return 0
+        let args = Array[String]{ "ZDIFFSTORE", to, keys.length }
+        args.append_many(keys)
+        return (this.run(args) !>).to_uint()
+    }
     /// Computes the union of `keys`, stores it in `to`, and returns the resulting cardinality.
     ///
     /// Optional `weights` multiply each input set's scores; `aggregate` may be `"SUM"`, `"MIN"`,
@@ -165,6 +268,35 @@ trait ZsetCommands {
     /// or `"MAX"`.
     + fn zinterstore(to: String, keys: Array[String], weights: Array[float] (.{}), aggregate: String ("")) uint !Error {
         return this.zset_store_op("ZINTERSTORE", to, keys, weights, aggregate) !>
+    }
+
+    fn blocking_zpop(command: String, keys: Array[String], timeout_seconds: float) ?PoppedMember !Error {
+        if keys.length == 0 : return null
+        let args = Array[String]{ command }
+        args.append_many(keys)
+        args.append(timeout_seconds.to_shortest_string())
+        let reply = this.run(args) !>
+        if reply.is_null() || reply.count < 3 : return null
+        return PoppedMember {
+            key: (reply.get(0) ! Value.null()).to_string()
+            member: (reply.get(1) ! Value.null()).to_string()
+            score: (reply.get(2) ! Value.null()).to_float()
+        }
+    }
+
+    fn zset_combine_op(command: String, keys: Array[String], weights: Array[float], aggregate: String) Value !Error {
+        if keys.length == 0 : return Value.of_array(.{})
+        let args = Array[String]{ command, keys.length }
+        args.append_many(keys)
+        if weights.length > 0 {
+            args.append("WEIGHTS")
+            each weights as w : args.append(w.to_shortest_string())
+        }
+        if aggregate.length > 0 {
+            args.append("AGGREGATE")
+            args.append(aggregate)
+        }
+        return this.run(args) !>
     }
 
     fn zset_store_op(command: String, to: String, keys: Array[String], weights: Array[float], aggregate: String) uint !Error {
@@ -181,6 +313,14 @@ trait ZsetCommands {
         }
         return (this.run(args) !>).to_uint()
     }
+}
+
+fn append_zadd_flags(args: Array[String], nx: bool, xx: bool, gt: bool, lt: bool, ch: bool) {
+    if nx : args.append("NX")
+    else if xx : args.append("XX")
+    if gt : args.append("GT")
+    else if lt : args.append("LT")
+    if ch : args.append("CH")
 }
 
 // Reads a member,score,member,score reply

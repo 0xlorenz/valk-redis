@@ -106,6 +106,9 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
     use ScanCommands
     use ScriptCommands
     use PublishCommands
+    use BitmapCommands
+    use HyperLogLogCommands
+    use GeoCommands
     con: net.TcpConnection
     //
     /// The settings this connection was opened with.
@@ -126,7 +129,10 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
     ~ server_info: Map[String] (.{})
     /// Out-of-band messages that arrived between commands, oldest first. `next_message` takes
     /// them from here.
-    pushes: Array[Value] (.{})
+    pushes: Deque[Value] (Deque[Value].new())
+    invalidations: Deque[Invalidation] (Deque[Invalidation].new())
+    /// Whether `CLIENT TRACKING` is currently enabled on this connection.
+    ~+ tracking: bool (false)
     /// How many channels, patterns, and sharded channels this connection is subscribed to.
     ~+ subscriptions: uint (0)
     subscribed_channels: Map[bool] (.{})
@@ -250,9 +256,9 @@ fn dial_socket(config: Config, unix_path: String) net.TcpConnection !Error {
     fn enqueue_push(value: Value) {
         let cap = this.config.max_pushes
         if cap > 0 && this.pushes.length >= cap {
-            this.pushes.pop_first() _
+            this.pushes.pop_front() _
         }
-        this.pushes.append(value)
+        this.pushes.push_back(value)
     }
 
     fn maybe_shrink_in() {

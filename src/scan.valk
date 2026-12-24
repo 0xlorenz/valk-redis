@@ -108,6 +108,7 @@ fn scan_items(reply: Value) Value {
     con: Client
     // The nodes still to walk after this one, for a cluster
     rest: Array[Client] (.{})
+    rest_index: uint (0)
     command: String
     key: String
     pattern: String
@@ -122,7 +123,8 @@ fn scan_items(reply: Value) Value {
         while true {
             if this.index < this.page.length : return this.page.get(this.index++) ! null
             if this.started && this.cursor == 0 {
-                this.con = this.rest.pop_first() ! return null
+                if this.rest_index >= this.rest.length : return null
+                this.con = this.rest.get(this.rest_index++) ! return null
                 this.started = false
             }
             let reply = this.con.run(scan_args(this.command, this.key, this.cursor, this.pattern, this.count)) !>

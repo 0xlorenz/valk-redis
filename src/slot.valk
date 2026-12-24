@@ -21,12 +21,11 @@
             length = close - start
         }
     }
-    let table = CRC16_TABLE
     let crc: uint = 0
     let i = start
     let end = start + length
     while i < end {
-        crc = ((crc << 8) ^ (table.get(((crc >> 8) ^ key[i]) & 0xff) ! 0)) & 0xffff
+        crc = ((crc << 8) ^ CRC16_TABLE[((crc >> 8) ^ key[i]) & 0xff]) & 0xffff
         i++
     }
     return crc % SLOT_COUNT
@@ -42,10 +41,10 @@ fn find_byte(data: local &[u8], target: u8, from: uint) uint {
 }
 
 // CRC16-CCITT (XMODEM), the variant Redis Cluster uses
-global CRC16_TABLE: Array[uint] (crc16_table())
+@shared CRC16_TABLE: [u16 x 256] (crc16_table())
 
-fn crc16_table() Array[uint] {
-    let table = Array[uint].new(256)
+fn crc16_table() [u16 x 256] {
+    let table: [u16 x 256] = .{ 0... }
     let i: uint = 0
     while i < 256 {
         let crc = i << 8
@@ -53,7 +52,7 @@ fn crc16_table() Array[uint] {
         while bit++ < 8 {
             crc = (crc & 0x8000) != 0 ? ((crc << 1) ^ 0x1021) : (crc << 1)
         }
-        table.append(crc & 0xffff)
+        table[i] = (crc & 0xffff).to(u16)
         i++
     }
     return table
@@ -81,7 +80,7 @@ fn command_keys() Map[uint] {
     let map: Map[uint] = .{}
     add_commands(map, KEYS_NONE, "PING ECHO INFO TIME DBSIZE KEYS SCAN RANDOMKEY FLUSHDB FLUSHALL CONFIG CLIENT CLUSTER COMMAND SCRIPT FUNCTION PUBLISH PUBSUB ROLE LASTSAVE SAVE BGSAVE BGREWRITEAOF SLOWLOG LATENCY ACL MODULE DEBUG WAIT HELLO AUTH READONLY READWRITE")
     add_commands(map, KEYS_FIRST, "SPUBLISH")
-    add_commands(map, KEYS_FIRST | READ_ONLY, "GET GETRANGE SUBSTR STRLEN GETBIT BITCOUNT BITPOS TTL PTTL EXPIRETIME PEXPIRETIME TYPE HGET HMGET HGETALL HKEYS HVALS HLEN HEXISTS HSTRLEN HRANDFIELD HSCAN LRANGE LLEN LINDEX LPOS SMEMBERS SISMEMBER SMISMEMBER SCARD SRANDMEMBER SSCAN ZRANGE ZRANGEBYSCORE ZRANGEBYLEX ZREVRANGE ZREVRANGEBYSCORE ZREVRANGEBYLEX ZSCORE ZMSCORE ZCARD ZCOUNT ZLEXCOUNT ZRANK ZREVRANK ZRANDMEMBER ZSCAN XRANGE XREVRANGE XLEN XPENDING GEOPOS GEODIST GEOHASH GEOSEARCH DUMP")
+    add_commands(map, KEYS_FIRST | READ_ONLY, "GET GETRANGE SUBSTR STRLEN GETBIT BITCOUNT BITPOS TTL PTTL EXPIRETIME PEXPIRETIME TYPE HGET HMGET HGETALL HKEYS HVALS HLEN HEXISTS HSTRLEN HRANDFIELD HSCAN HTTL HPTTL HEXPIRETIME HPEXPIRETIME LRANGE LLEN LINDEX LPOS SMEMBERS SISMEMBER SMISMEMBER SCARD SRANDMEMBER SSCAN ZRANGE ZRANGEBYSCORE ZRANGEBYLEX ZREVRANGE ZREVRANGEBYSCORE ZREVRANGEBYLEX ZSCORE ZMSCORE ZCARD ZCOUNT ZLEXCOUNT ZRANK ZREVRANK ZRANDMEMBER ZSCAN XRANGE XREVRANGE XLEN XPENDING GEOPOS GEODIST GEOHASH GEOSEARCH DUMP")
     add_commands(map, KEYS_ALL | READ_ONLY, "MGET EXISTS SINTER SUNION SDIFF TOUCH PFCOUNT")
     add_commands(map, KEYS_ALL, "DEL UNLINK PFMERGE SINTERSTORE SUNIONSTORE SDIFFSTORE")
     add_commands(map, KEYS_PAIRS, "MSET MSETNX")

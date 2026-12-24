@@ -56,9 +56,11 @@ trait StreamCommands {
     /// `id` is `*` for an id from the clock, which is what a stream is normally used with, or an
     /// id of your own. `maxlen` above 0 trims the stream to roughly that many entries, which is
     /// how a stream is kept from growing without end; `approximate` false trims it exactly, at
-    /// a price.
-    + fn xadd(key: String, fields: Map[String], id: String ("*"), maxlen: uint (0), approximate: bool (true)) String !Error {
+    /// a price. `nomkstream` avoids creating the stream when it does not exist yet (Redis 6.2+),
+    /// returning `""` if the key was missing.
+    + fn xadd(key: String, fields: Map[String], id: String ("*"), maxlen: uint (0), approximate: bool (true), nomkstream: bool (false)) String !Error {
         let args = Array[String]{ "XADD", key }
+        if nomkstream : args.append("NOMKSTREAM")
         if maxlen > 0 {
             args.append("MAXLEN")
             if approximate : args.append("~")
@@ -185,6 +187,37 @@ trait StreamCommands {
     /// Removes a consumer from a consumer group and returns how many pending entries it held.
     + fn xgroup_delconsumer(key: String, group: String, consumer: String) uint !Error {
         return (this.run(.{ "XGROUP", "DELCONSUMER", key, group, consumer }) !>).to_uint()
+    }
+    /// Sets the last delivered ID of a consumer group (`XGROUP SETID`).
+    + fn xgroup_setid(key: String, group: String, id: String) !Error {
+        this.run(.{ "XGROUP", "SETID", key, group, id }) !>
+    }
+    /// Creates a consumer in a consumer group without reading, returning whether it was newly
+    /// created (`XGROUP CREATECONSUMER`, Redis 6.2+).
+    + fn xgroup_createconsumer(key: String, group: String, consumer: String) bool !Error {
+        return (this.run(.{ "XGROUP", "CREATECONSUMER", key, group, consumer }) !>).to_int() > 0
+    }
+    /// Returns information about a stream (`XINFO STREAM`).
+    + fn xinfo_stream(key: String) Map[Value] !Error {
+        return (this.run(.{ "XINFO", "STREAM", key }) !>).to_map()
+    }
+    /// Returns information about all consumer groups of a stream (`XINFO GROUPS`).
+    + fn xinfo_groups(key: String) Array[Map[Value]] !Error {
+        let reply = this.run(.{ "XINFO", "GROUPS", key }) !>
+        let out = Array[Map[Value]]{}
+        each reply.to_array() as item {
+            out.append(item.to_map())
+        }
+        return out
+    }
+    /// Returns information about all consumers in a consumer group (`XINFO CONSUMERS`).
+    + fn xinfo_consumers(key: String, group: String) Array[Map[Value]] !Error {
+        let reply = this.run(.{ "XINFO", "CONSUMERS", key, group }) !>
+        let out = Array[Map[Value]]{}
+        each reply.to_array() as item {
+            out.append(item.to_map())
+        }
+        return out
     }
 
     /// Reads entries for one consumer of a group.

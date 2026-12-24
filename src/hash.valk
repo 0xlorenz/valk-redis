@@ -69,4 +69,78 @@ trait HashCommands {
     + fn hincr_by_float(key: String, field: String, amount: float) float !Error {
         return (this.run(.{ "HINCRBYFLOAT", key, field, amount.to_shortest_string() }) !>).to_float()
     }
+    /// Returns the string length of the value associated with `field` in a hash, or 0 if missing.
+    + fn hstrlen(key: String, field: String) uint !Error {
+        return (this.run(.{ "HSTRLEN", key, field }) !>).to_uint()
+    }
+    /// Returns a random field name from a hash, or null when the key does not exist. Needs Redis 6.2+.
+    + fn hrandfield(key: String) ?String !Error {
+        return (this.run(.{ "HRANDFIELD", key }) !>).to_string_or_null()
+    }
+    /// Returns `count` random field names from a hash. A negative `count` may repeat fields.
+    /// Needs Redis 6.2+.
+    + fn hrandfields(key: String, count: int) Array[String] !Error {
+        return (this.run(.{ "HRANDFIELD", key, count }) !>).to_strings()
+    }
+    /// Returns `count` random fields with their values from a hash. Needs Redis 6.2+.
+    + fn hrandfields_with_values(key: String, count: int) Array[HashField] !Error {
+        let reply = this.run(.{ "HRANDFIELD", key, count, "WITHVALUES" }) !>
+        let items = reply.to_array()
+        let out = Array[HashField].new(items.length / 2)
+        let i: uint = 0
+        while i + 1 < items.length {
+            let f = (items.get(i) ! Value.null()).to_string()
+            let v = (items.get(i + 1) ! Value.null()).to_string()
+            out.append(HashField { field: f, value: v })
+            i += 2
+        }
+        return out
+    }
+    /// Sets a lifetime in seconds on specific hash `fields`. Returns per-field status codes
+    /// (`1` set, `0` condition not met, `2` expired immediately, `-2` missing). Needs Redis 7.4+.
+    + fn hexpire(key: String, seconds: uint, fields: Array[String], nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) Array[int] !Error {
+        return this.hexpire_cmd("HEXPIRE", key, seconds, fields, nx, xx, gt, lt) !>
+    }
+    /// Sets a lifetime in milliseconds on specific hash `fields`. Needs Redis 7.4+.
+    + fn hpexpire(key: String, milliseconds: uint, fields: Array[String], nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) Array[int] !Error {
+        return this.hexpire_cmd("HPEXPIRE", key, milliseconds, fields, nx, xx, gt, lt) !>
+    }
+    /// Sets an absolute Unix expiration timestamp in seconds on specific hash `fields`. Needs Redis 7.4+.
+    + fn hexpire_at(key: String, unix_seconds: uint, fields: Array[String], nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) Array[int] !Error {
+        return this.hexpire_cmd("HEXPIREAT", key, unix_seconds, fields, nx, xx, gt, lt) !>
+    }
+    /// Sets an absolute Unix expiration timestamp in milliseconds on specific hash `fields`. Needs Redis 7.4+.
+    + fn hpexpire_at(key: String, unix_ms: uint, fields: Array[String], nx: bool (false), xx: bool (false), gt: bool (false), lt: bool (false)) Array[int] !Error {
+        return this.hexpire_cmd("HPEXPIREAT", key, unix_ms, fields, nx, xx, gt, lt) !>
+    }
+    /// Returns the remaining TTL in seconds for each field (`-1` no expiry, `-2` missing). Needs Redis 7.4+.
+    + fn httl(key: String, fields: Array[String]) Array[int] !Error {
+        return this.hfield_int_cmd("HTTL", key, fields) !>
+    }
+    /// Returns the remaining TTL in milliseconds for each field (`-1` no expiry, `-2` missing). Needs Redis 7.4+.
+    + fn hpttl(key: String, fields: Array[String]) Array[int] !Error {
+        return this.hfield_int_cmd("HPTTL", key, fields) !>
+    }
+    /// Removes the expiration from specific hash `fields` (`1` persisted, `-1` no expiry, `-2` missing).
+    /// Needs Redis 7.4+.
+    + fn hpersist(key: String, fields: Array[String]) Array[int] !Error {
+        return this.hfield_int_cmd("HPERSIST", key, fields) !>
+    }
+
+    fn hexpire_cmd(cmd: String, key: String, duration: uint, fields: Array[String], nx: bool, xx: bool, gt: bool, lt: bool) Array[int] !Error {
+        if fields.length == 0 : return .{}
+        let args = Array[String]{ cmd, key, duration }
+        append_expire_flags(args, nx, xx, gt, lt)
+        args.append("FIELDS")
+        args.append(fields.length)
+        args.append_many(fields)
+        return (this.run(args) !>).to_ints()
+    }
+
+    fn hfield_int_cmd(cmd: String, key: String, fields: Array[String]) Array[int] !Error {
+        if fields.length == 0 : return .{}
+        let args = Array[String]{ cmd, key, "FIELDS", fields.length }
+        args.append_many(fields)
+        return (this.run(args) !>).to_ints()
+    }
 }

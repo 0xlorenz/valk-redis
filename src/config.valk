@@ -112,24 +112,25 @@ use valk.url
 
 /// Opens a connection described by a URL.
 ///
-/// `redis://` is a plain TCP connection, `rediss://` one over TLS, and `unix://` one over a
-/// Unix domain socket. The URL may carry the credentials and the database:
-/// `rediss://default:secret@cache.example.com:6380/2` or
+/// `redis://` is a plain TCP connection, `rediss://` one over TLS, and `unix://` or
+/// `redis+unix://` one over a Unix domain socket. The URL may carry the credentials and the
+/// database: `rediss://default:secret@cache.example.com:6380/2` or
 /// `unix://:secret@/var/run/redis/redis.sock?db=2`. A `protocol=3` in the query string asks
 /// for RESP3.
 + fn connect_url(text: String, timeout_ms: uint (5000)) Connection !Error {
     return connect_with(config_from_url(text, timeout_ms) !>) !>
 }
 
-/// Reads a `redis://`, `rediss://` or `unix://` URL as a `Config`, for a pool or a changed setting.
+/// Reads a `redis://`, `rediss://`, `unix://`, or `redis+unix://` URL as a `Config`, for a pool
+/// or a changed setting.
 ///
 /// Supported query parameters on all schemes: `db`, `username`, `password`, `protocol` (2 or 3),
 /// `client_name`, `read_timeout_ms`, and `write_timeout_ms`.
 + fn config_from_url(text: String, timeout_ms: uint (5000)) Config !Error {
     let parts = url.parse(text)
-    if parts.scheme == "unix" {
+    if parts.scheme == "unix" || parts.scheme == "redis+unix" {
         if parts.host.length > 0 {
-            throw .connect("A unix URL must start with unix:///path or unix://user:pass@/path")
+            throw .connect("A unix URL must start with unix:///path or redis+unix:///path")
         }
         let socket_path = url.decode(parts.path)
         if socket_path.length == 0 {

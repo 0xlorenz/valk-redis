@@ -96,6 +96,9 @@ class Shard {
     use ScanCommands
     use ScriptCommands
     use PublishCommands
+    use BitmapCommands
+    use HyperLogLogCommands
+    use GeoCommands
 
     /// The settings this client was made with.
     + config: ClusterConfig
@@ -473,19 +476,97 @@ class Shard {
         return total
     }
 
-    /// Removes every key from every primary.
-    + fn flushdb() !Error {
-        this.run_on_primaries(.{ "FLUSHDB" }) !>
+    /// Removes every key from every primary. Set `async_mode: true` to free memory in the background.
+    + fn flushdb(async_mode: bool (false)) !Error {
+        if async_mode : this.run_on_primaries(.{ "FLUSHDB", "ASYNC" }) !>
+        else : this.run_on_primaries(.{ "FLUSHDB" }) !>
     }
     /// Removes every key from every primary; a cluster has one database, so this is `flushdb`.
-    + fn flushall() !Error {
-        this.run_on_primaries(.{ "FLUSHALL" }) !>
+    + fn flushall(async_mode: bool (false)) !Error {
+        if async_mode : this.run_on_primaries(.{ "FLUSHALL", "ASYNC" }) !>
+        else : this.run_on_primaries(.{ "FLUSHALL" }) !>
     }
 
     /// Stores a script on every primary and returns its SHA-1.
     + fn script_load(source: String) String !Error {
         let replies = this.run_on_primaries(.{ "SCRIPT", "LOAD", source }) !>
         return (replies.get(0) ! Value.null()).to_string()
+    }
+
+    /// Loads a Redis Functions library on every primary and returns its name (Redis 7.0+).
+    + fn function_load(code: String, replace: bool (false)) String !Error {
+        let args = Array[String]{ "FUNCTION", "LOAD" }
+        if replace : args.append("REPLACE")
+        args.append(code)
+        let replies = this.run_on_primaries(args) !>
+        return (replies.get(0) ! Value.null()).to_string()
+    }
+
+    /// Deletes a Redis Functions library on every primary (Redis 7.0+).
+    + fn function_delete(library_name: String) !Error {
+        this.run_on_primaries(.{ "FUNCTION", "DELETE", library_name }) !>
+    }
+
+    /// Deletes all Redis Functions libraries on every primary (Redis 7.0+).
+    + fn function_flush(async_mode: bool (false)) !Error {
+        if async_mode : this.run_on_primaries(.{ "FUNCTION", "FLUSH", "ASYNC" }) !>
+        else : this.run_on_primaries(.{ "FUNCTION", "FLUSH" }) !>
+    }
+
+    /// Multi-key `GET` across arbitrary hash slots, batched per cluster node via pipeline.
+    ///
+    /// Unlike `mget` (which requires all keys to share a single slot for atomicity), `mget_batch`
+    /// works on keys in any slots and returns values in the exact order of `keys`.
+    + fn mget_batch(keys: Array[String]) Array[?String] !Error {
+        if keys.length == 0 : return .{}
+        let pipe = this.pipeline()
+        each keys as k : pipe.get(k)
+        let replies = pipe.exec() !>
+        let out = Array[?String].new(keys.length)
+        each replies as r {
+            if r.type == TYPE.error : throw_reply_error(r)
+            out.append(r.to_string_or_null())
+        }
+        return out
+    }
+
+    /// Multi-key `SET` across arbitrary hash slots, batched per cluster node via pipeline.
+    + fn mset_batch(values: Map[String]) !Error {
+        if values.length == 0 : return
+        let pipe = this.pipeline()
+        each values as v, k : pipe.set(k, v)
+        let replies = pipe.exec() !>
+        each replies as r {
+            if r.type == TYPE.error : throw_reply_error(r)
+        }
+    }
+
+    /// Multi-key `DEL` across arbitrary hash slots, batched per cluster node via pipeline.
+    + fn del_batch(keys: Array[String]) uint !Error {
+        if keys.length == 0 : return 0
+        let pipe = this.pipeline()
+        each keys as k : pipe.del(k)
+        let replies = pipe.exec() !>
+        let total: uint = 0
+        each replies as r {
+            if r.type == TYPE.error : throw_reply_error(r)
+            total += r.to_uint()
+        }
+        return total
+    }
+
+    /// Multi-key `UNLINK` across arbitrary hash slots, batched per cluster node via pipeline.
+    + fn unlink_batch(keys: Array[String]) uint !Error {
+        if keys.length == 0 : return 0
+        let pipe = this.pipeline()
+        each keys as k : pipe.unlink(k)
+        let replies = pipe.exec() !>
+        let total: uint = 0
+        each replies as r {
+            if r.type == TYPE.error : throw_reply_error(r)
+            total += r.to_uint()
+        }
+        return total
     }
 
     /// Walks every key of the cluster, one primary after the other.
@@ -564,6 +645,80 @@ class NodeClient is Client {
     + fn add(args: Array[String]) SELF {
         this.commands.append(args)
         return this
+    }
+
+    /// Queues `GET key`.
+    + fn get(key: String) SELF {
+        return this.add(.{ "GET", key })
+    }
+    /// Queues `SET key value` with optional expiry and condition flags.
+    + fn set(key: String, value: String, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) SELF {
+        let args = Array[String]{ "SET", key, value }
+        if expire_seconds > 0 {
+            args.append("EX")
+            args.append(expire_seconds)
+        } else if expire_ms > 0 {
+            args.append("PX")
+            args.append(expire_ms)
+        } else if keep_ttl {
+            args.append("KEEPTTL")
+        }
+        if if_not_exists : args.append("NX")
+        else if if_exists : args.append("XX")
+        return this.add(args)
+    }
+    /// Queues `DEL key`.
+    + fn del(key: String) SELF { return this.add(.{ "DEL", key }) }
+    /// Queues `UNLINK key`.
+    + fn unlink(key: String) SELF { return this.add(.{ "UNLINK", key }) }
+    /// Queues `EXISTS key`.
+    + fn exists(key: String) SELF { return this.add(.{ "EXISTS", key }) }
+    /// Queues `EXPIRE key seconds`.
+    + fn expire(key: String, seconds: uint) SELF { return this.add(.{ "EXPIRE", key, seconds }) }
+    /// Queues `PEXPIRE key milliseconds`.
+    + fn pexpire(key: String, milliseconds: uint) SELF { return this.add(.{ "PEXPIRE", key, milliseconds }) }
+    /// Queues `TTL key`.
+    + fn ttl(key: String) SELF { return this.add(.{ "TTL", key }) }
+    /// Queues `PTTL key`.
+    + fn pttl(key: String) SELF { return this.add(.{ "PTTL", key }) }
+    /// Queues `INCR key`.
+    + fn incr(key: String) SELF { return this.add(.{ "INCR", key }) }
+    /// Queues `INCRBY key amount`.
+    + fn incr_by(key: String, amount: int) SELF { return this.add(.{ "INCRBY", key, amount }) }
+    /// Queues `DECR key`.
+    + fn decr(key: String) SELF { return this.add(.{ "DECR", key }) }
+    /// Queues `DECRBY key amount`.
+    + fn decr_by(key: String, amount: int) SELF { return this.add(.{ "DECRBY", key, amount }) }
+    /// Queues `HGET key field`.
+    + fn hget(key: String, field: String) SELF { return this.add(.{ "HGET", key, field }) }
+    /// Queues `HSET key field value`.
+    + fn hset(key: String, field: String, value: String) SELF { return this.add(.{ "HSET", key, field, value }) }
+    /// Queues `HDEL key field`.
+    + fn hdel(key: String, field: String) SELF { return this.add(.{ "HDEL", key, field }) }
+    /// Queues `HGETALL key`.
+    + fn hgetall(key: String) SELF { return this.add(.{ "HGETALL", key }) }
+    /// Queues `LPUSH key value`.
+    + fn lpush(key: String, value: String) SELF { return this.add(.{ "LPUSH", key, value }) }
+    /// Queues `RPUSH key value`.
+    + fn rpush(key: String, value: String) SELF { return this.add(.{ "RPUSH", key, value }) }
+    /// Queues `LPOP key`.
+    + fn lpop(key: String) SELF { return this.add(.{ "LPOP", key }) }
+    /// Queues `RPOP key`.
+    + fn rpop(key: String) SELF { return this.add(.{ "RPOP", key }) }
+    /// Queues `SADD key member`.
+    + fn sadd(key: String, member: String) SELF { return this.add(.{ "SADD", key, member }) }
+    /// Queues `SREM key member`.
+    + fn srem(key: String, member: String) SELF { return this.add(.{ "SREM", key, member }) }
+    /// Queues `ZADD key score member`.
+    + fn zadd(key: String, score: float, member: String) SELF { return this.add(.{ "ZADD", key, score.to_shortest_string(), member }) }
+    /// Queues `ZREM key member`.
+    + fn zrem(key: String, member: String) SELF { return this.add(.{ "ZREM", key, member }) }
+    /// Queues `PING`.
+    + fn ping() SELF { return this.add(.{ "PING" }) }
+
+    /// Sends every command across cluster nodes and discards all replies.
+    + fn exec_discard() !Error {
+        let _ = this.exec() !>
     }
 
     /// Sends every command and returns their replies in order.

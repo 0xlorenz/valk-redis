@@ -1,3 +1,23 @@
+/// Options for `set_options`.
++ class SetOptions {
+    /// Expire after this many seconds (`EX`). 0 skips.
+    + expire_seconds: uint (0)
+    /// Expire after this many milliseconds (`PX`). 0 skips.
+    + expire_ms: uint (0)
+    /// Expire at this Unix timestamp in seconds (`EXAT`, Redis 6.2+). 0 skips.
+    + expire_at_seconds: uint (0)
+    /// Expire at this Unix timestamp in milliseconds (`PXAT`, Redis 6.2+). 0 skips.
+    + expire_at_ms: uint (0)
+    /// Keep the existing TTL (`KEEPTTL`).
+    + keep_ttl: bool (false)
+    /// Only set the key if it does not already exist (`NX`).
+    + nx: bool (false)
+    /// Only set the key if it already exists (`XX`).
+    + xx: bool (false)
+    /// Return the old string value stored at the key, or null (`GET`, Redis 6.2+).
+    + get: bool (false)
+}
+
 trait KeyCommands {
 
     //
@@ -96,6 +116,69 @@ trait KeyCommands {
     + fn type_of(key: String) String !Error {
         return (this.run(.{ "TYPE", key }) !>).to_string()
     }
+    /// Returns the absolute Unix timestamp in seconds at which the key will expire, -1 if it has
+    /// no expiration, or -2 if it does not exist. Needs Redis 7.0 or newer.
+    + fn expire_time(key: String) int !Error {
+        return this.fast_int_key("EXPIRETIME", key) !>
+    }
+    /// Returns the absolute Unix timestamp in milliseconds at which the key will expire, -1 if it
+    /// has no expiration, or -2 if it does not exist. Needs Redis 7.0 or newer.
+    + fn pexpire_time(key: String) int !Error {
+        return this.fast_int_key("PEXPIRETIME", key) !>
+    }
+    /// Copies the value stored at `source` to `destination` and returns whether it was copied.
+    ///
+    /// Optional `db` selects another destination database (standalone only). Needs Redis 6.2+.
+    + fn copy_key(source: String, destination: String, db: ?uint (null), replace: bool (false)) bool !Error {
+        let args = Array[String]{ "COPY", source, destination }
+        if isset(db) {
+            args.append("DB")
+            args.append(db)
+        }
+        if replace : args.append("REPLACE")
+        return (this.run(args) !>).to_int() > 0
+    }
+    /// Alters the last access time of a key and returns whether it existed.
+    + fn touch(key: String) bool !Error {
+        return (this.fast_int_key("TOUCH", key) !>) > 0
+    }
+    /// Alters the last access time of several keys and returns how many existed.
+    + fn touch_many(keys: Array[String]) uint !Error {
+        if keys.length == 0 : return 0
+        let args = Array[String]{ "TOUCH" }
+        args.append_many(keys)
+        return (this.run(args) !>).to_uint()
+    }
+    /// Serializes the value stored at `key` in a Redis-specific format, or returns null if missing.
+    + fn dump(key: String) ?String !Error {
+        return (this.run(.{ "DUMP", key }) !>).to_string_or_null()
+    }
+    /// Creates a key from a `dump`-serialized value with a TTL in milliseconds (0 for no expiry).
+    + fn restore(key: String, ttl_ms: uint, serialized: String, replace: bool (false), abs_ttl: bool (false), idle_time: uint (0), freq: uint (0)) !Error {
+        let args = Array[String]{ "RESTORE", key, ttl_ms, serialized }
+        if replace : args.append("REPLACE")
+        if abs_ttl : args.append("ABSTTL")
+        if idle_time > 0 {
+            args.append("IDLETIME")
+            args.append(idle_time)
+        }
+        if freq > 0 {
+            args.append("FREQ")
+            args.append(freq)
+        }
+        this.run(args) !>
+    }
+    /// Returns the number of bytes that a key and its value require in RAM, or null if missing.
+    + fn memory_usage(key: String, samples: uint (0)) ?uint !Error {
+        let args = Array[String]{ "MEMORY", "USAGE", key }
+        if samples > 0 {
+            args.append("SAMPLES")
+            args.append(samples)
+        }
+        let reply = this.run(args) !>
+        if reply.is_null() : return null
+        return reply.to_uint()
+    }
     //
     // Strings
     //
@@ -111,6 +194,46 @@ trait KeyCommands {
     /// `keep_ttl` keeps the lifetime the key already had.
     + fn set(key: String, value: String, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) bool !Error {
         return this.fast_set(key, value, expire_seconds, expire_ms, if_not_exists, if_exists, keep_ttl) !>
+    }
+    /// Sets `key` to `value` with full `SET` options (`EX`, `PX`, `EXAT`, `PXAT`, `NX`, `XX`,
+    /// `KEEPTTL`, `GET`).
+    ///
+    /// Returns the server reply (`"OK"` or null normally, or the previous value when `options.get`
+    /// is true).
+    + fn set_options(key: String, value: String, options: SetOptions) Value !Error {
+        let args = Array[String]{ "SET", key, value }
+        if options.nx : args.append("NX")
+        else if options.xx : args.append("XX")
+        if options.get : args.append("GET")
+        if options.expire_seconds > 0 {
+            args.append("EX")
+            args.append(options.expire_seconds)
+        } else if options.expire_ms > 0 {
+            args.append("PX")
+            args.append(options.expire_ms)
+        } else if options.expire_at_seconds > 0 {
+            args.append("EXAT")
+            args.append(options.expire_at_seconds)
+        } else if options.expire_at_ms > 0 {
+            args.append("PXAT")
+            args.append(options.expire_at_ms)
+        } else if options.keep_ttl {
+            args.append("KEEPTTL")
+        }
+        return this.run(args) !>
+    }
+    /// Sets `key` to `value` and returns its previous value (`SET ... GET`), or null if it did
+    /// not exist. Needs Redis 6.2 or newer.
+    + fn set_get(key: String, value: String, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) ?String !Error {
+        let reply = this.set_options(key, value, SetOptions {
+            expire_seconds: expire_seconds
+            expire_ms: expire_ms
+            nx: if_not_exists
+            xx: if_exists
+            keep_ttl: keep_ttl
+            get: true
+        }) !>
+        return reply.to_string_or_null()
     }
     /// Sets a key with a lifetime in seconds.
     + fn setex(key: String, value: String, seconds: uint) !Error {
@@ -177,6 +300,15 @@ trait KeyCommands {
     /// Appends to a key and returns the new length.
     + fn append(key: String, value: String) uint !Error {
         return (this.run(.{ "APPEND", key, value }) !>).to_uint()
+    }
+    /// Returns the substring of the string stored at `key` between `start` and `end` (inclusive).
+    + fn getrange(key: String, start: int, end: int) String !Error {
+        return (this.run(.{ "GETRANGE", key, start, end }) !>).to_string()
+    }
+    /// Overwrites part of the string stored at `key` starting at `offset` and returns the new
+    /// byte length of the string.
+    + fn setrange(key: String, offset: uint, value: String) uint !Error {
+        return (this.run(.{ "SETRANGE", key, offset, value }) !>).to_uint()
     }
     /// Returns the length of the value of a key, or 0 when it does not exist.
     + fn strlen(key: String) uint !Error {
@@ -276,17 +408,58 @@ extend Connection {
     + fn config_set(name: String, value: String) !Error {
         this.run(.{ "CONFIG", "SET", name, value }) !>
     }
-    /// Removes every key of the selected database.
-    + fn flushdb() !Error {
-        this.run(.{ "FLUSHDB" }) !>
+    /// Removes every key of the selected database. Set `async_mode: true` to free memory in the
+    /// background (`FLUSHDB ASYNC`).
+    + fn flushdb(async_mode: bool (false)) !Error {
+        if async_mode : this.run(.{ "FLUSHDB", "ASYNC" }) !>
+        else : this.run(.{ "FLUSHDB" }) !>
     }
-    /// Removes every key of every database.
-    + fn flushall() !Error {
-        this.run(.{ "FLUSHALL" }) !>
+    /// Removes every key of every database. Set `async_mode: true` to free memory in the
+    /// background (`FLUSHALL ASYNC`).
+    + fn flushall(async_mode: bool (false)) !Error {
+        if async_mode : this.run(.{ "FLUSHALL", "ASYNC" }) !>
+        else : this.run(.{ "FLUSHALL" }) !>
     }
     /// Returns the Unix time of the server in seconds.
     + fn time() uint !Error {
         let reply = this.run(.{ "TIME" }) !>
         return (reply.get(0) ! Value.null()).to_uint()
+    }
+    /// Sends `ECHO message` and returns the echoed string.
+    + fn echo(message: String) String !Error {
+        return (this.run(.{ "ECHO", message }) !>).to_string()
+    }
+    /// Returns the ID of the current connection (`CLIENT ID`).
+    + fn client_id() uint !Error {
+        return (this.run(.{ "CLIENT", "ID" }) !>).to_uint()
+    }
+    /// Returns the name of the current connection, or null if none is set (`CLIENT GETNAME`).
+    + fn client_getname() ?String !Error {
+        return (this.run(.{ "CLIENT", "GETNAME" }) !>).to_string_or_null()
+    }
+    /// Sets the name of the current connection (`CLIENT SETNAME`).
+    + fn client_setname(name: String) !Error {
+        this.run(.{ "CLIENT", "SETNAME", name }) !>
+    }
+    /// Returns the username of the current connection (`ACL WHOAMI`).
+    + fn acl_whoami() String !Error {
+        return (this.run(.{ "ACL", "WHOAMI" }) !>).to_string()
+    }
+    /// Returns the active ACL rules (`ACL LIST`).
+    + fn acl_list() Array[String] !Error {
+        return (this.run(.{ "ACL", "LIST" }) !>).to_strings()
+    }
+    /// Returns the configured ACL usernames (`ACL USERS`).
+    + fn acl_users() Array[String] !Error {
+        return (this.run(.{ "ACL", "USERS" }) !>).to_strings()
+    }
+    /// Returns the replication role of the server (`ROLE`).
+    + fn role() Value !Error {
+        return this.run(.{ "ROLE" }) !>
+    }
+    /// Blocks until all previous write commands are acknowledged by at least `num_replicas`
+    /// replicas, or `timeout_ms` elapses (0 waits forever). Returns the number of replicas reached.
+    + fn wait_replicas(num_replicas: uint, timeout_ms: uint) uint !Error {
+        return (this.run(.{ "WAIT", num_replicas, timeout_ms }) !>).to_uint()
     }
 }

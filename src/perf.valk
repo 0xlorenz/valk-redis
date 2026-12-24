@@ -1,4 +1,5 @@
 use valk.io
+use valk.mem
 
 // Chunk size for streaming reads/writes
 value STREAM_CHUNK (65536)
@@ -42,6 +43,50 @@ extend Connection {
         let found = this.get_into(key, buf) !>
         if !found : return null
         return buf
+    }
+
+    /// Zero-copy `DEL` taking a byte slice key directly.
+    + fn del_bytes(key: local &[u8]) bool !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(2)
+        this.write_bulk_str("DEL")
+        this.write_bulk_bytes(key)
+        this.flush() !>
+        return (this.receive_int() !>) > 0
+    }
+
+    /// Zero-copy `EXISTS` taking a byte slice key directly.
+    + fn exists_bytes(key: local &[u8]) bool !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(2)
+        this.write_bulk_str("EXISTS")
+        this.write_bulk_bytes(key)
+        this.flush() !>
+        return (this.receive_int() !>) > 0
+    }
+
+    /// Zero-copy `HSET` taking byte slices directly and returning whether the field is new.
+    + fn hset_bytes(key: local &[u8], field: local &[u8], value: local &[u8]) bool !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(4)
+        this.write_bulk_str("HSET")
+        this.write_bulk_bytes(key)
+        this.write_bulk_bytes(field)
+        this.write_bulk_bytes(value)
+        this.flush() !>
+        return (this.receive_int() !>) > 0
+    }
+
+    /// Buffer-reusing `HGET`: appends the field value directly into `out` without allocating
+    /// an intermediate `Value` or `String`. Returns false when missing.
+    + fn hget_into(key: local &[u8], field: local &[u8], out: ByteBuffer) bool !Error {
+        if this.closed : throw .closed("The connection is closed")
+        this.write_array_header(3)
+        this.write_bulk_str("HGET")
+        this.write_bulk_bytes(key)
+        this.write_bulk_bytes(field)
+        this.flush() !>
+        return this.receive_into(out) !>
     }
 
     /// Buffer-reusing `GET`: appends the value of `key` directly into `out` without allocating
@@ -1015,11 +1060,7 @@ extend Connection {
 }
 
 fn copy_slice_bytes(src: local &[u8], dst: local mut &[u8], dst_offset: uint) {
-    let i: uint = 0
-    while i < src.length {
-        dst[dst_offset + i] = src[i]
-        i++
-    }
+    if src.length > 0 : mem.copy(src, dst.view(dst_offset, src.length))
 }
 
 extend Cluster {

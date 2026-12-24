@@ -42,6 +42,15 @@
         return this
     }
 
+    /// Queues `GET key` from a byte slice directly.
+    + fn get_bytes(key: local &[u8]) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("GET")
+        this.con.write_bulk_bytes(key)
+        this.count++
+        return this
+    }
+
     /// Queues `SET key value` with optional expiry and condition flags.
     + fn set(key: String, value: String, expire_seconds: uint (0), expire_ms: uint (0), if_not_exists: bool (false), if_exists: bool (false), keep_ttl: bool (false)) SELF {
         this.con.write_set_bytes_cmd(key, value, expire_seconds, expire_ms, if_not_exists, if_exists, keep_ttl)
@@ -60,6 +69,42 @@
     + fn del(key: String) SELF {
         this.con.write_array_header(2)
         this.con.write_bulk_str("DEL")
+        this.con.write_bulk_str(key)
+        this.count++
+        return this
+    }
+
+    /// Queues `DEL key` from a byte slice directly.
+    + fn del_bytes(key: local &[u8]) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("DEL")
+        this.con.write_bulk_bytes(key)
+        this.count++
+        return this
+    }
+
+    /// Queues `EXISTS key`.
+    + fn exists(key: String) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("EXISTS")
+        this.con.write_bulk_str(key)
+        this.count++
+        return this
+    }
+
+    /// Queues `TTL key`.
+    + fn ttl(key: String) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("TTL")
+        this.con.write_bulk_str(key)
+        this.count++
+        return this
+    }
+
+    /// Queues `PTTL key`.
+    + fn pttl(key: String) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("PTTL")
         this.con.write_bulk_str(key)
         this.count++
         return this
@@ -142,6 +187,16 @@
         return this
     }
 
+    /// Queues `HGET key field` from byte slices directly.
+    + fn hget_bytes(key: local &[u8], field: local &[u8]) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("HGET")
+        this.con.write_bulk_bytes(key)
+        this.con.write_bulk_bytes(field)
+        this.count++
+        return this
+    }
+
     /// Queues `HSET key field value`.
     + fn hset(key: String, field: String, value: String) SELF {
         this.con.write_array_header(4)
@@ -149,6 +204,17 @@
         this.con.write_bulk_str(key)
         this.con.write_bulk_str(field)
         this.con.write_bulk_str(value)
+        this.count++
+        return this
+    }
+
+    /// Queues `HSET key field value` from byte slices directly.
+    + fn hset_bytes(key: local &[u8], field: local &[u8], value: local &[u8]) SELF {
+        this.con.write_array_header(4)
+        this.con.write_bulk_str("HSET")
+        this.con.write_bulk_bytes(key)
+        this.con.write_bulk_bytes(field)
+        this.con.write_bulk_bytes(value)
         this.count++
         return this
     }
@@ -210,6 +276,17 @@
         return this
     }
 
+    /// Queues `LRANGE key start stop`.
+    + fn lrange(key: String, start: int (0), stop: int (-1)) SELF {
+        this.con.write_array_header(4)
+        this.con.write_bulk_str("LRANGE")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_int(start)
+        this.con.write_bulk_int(stop)
+        this.count++
+        return this
+    }
+
     /// Queues `SADD key member`.
     + fn sadd(key: String, member: String) SELF {
         this.con.write_array_header(3)
@@ -230,6 +307,15 @@
         return this
     }
 
+    /// Queues `SMEMBERS key`.
+    + fn smembers(key: String) SELF {
+        this.con.write_array_header(2)
+        this.con.write_bulk_str("SMEMBERS")
+        this.con.write_bulk_str(key)
+        this.count++
+        return this
+    }
+
     /// Queues `ZADD key score member`.
     + fn zadd(key: String, score: float, member: String) SELF {
         this.con.write_array_header(4)
@@ -245,6 +331,28 @@
     + fn zrem(key: String, member: String) SELF {
         this.con.write_array_header(3)
         this.con.write_bulk_str("ZREM")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_str(member)
+        this.count++
+        return this
+    }
+
+    /// Queues `ZRANGE key start stop [REV]`.
+    + fn zrange(key: String, start: int (0), stop: int (-1), reverse: bool (false)) SELF {
+        this.con.write_array_header(reverse ? 5 : 4)
+        this.con.write_bulk_str("ZRANGE")
+        this.con.write_bulk_str(key)
+        this.con.write_bulk_int(start)
+        this.con.write_bulk_int(stop)
+        if reverse : this.con.write_bulk_str("REV")
+        this.count++
+        return this
+    }
+
+    /// Queues `ZSCORE key member`.
+    + fn zscore(key: String, member: String) SELF {
+        this.con.write_array_header(3)
+        this.con.write_bulk_str("ZSCORE")
         this.con.write_bulk_str(key)
         this.con.write_bulk_str(member)
         this.count++
@@ -312,6 +420,72 @@
             this.discard_one_reply() ! {
                 this.con.tainted = true
                 throw E
+            }
+        }
+        this.con.maybe_shrink_in()
+    }
+
+    /// Sends every command added so far and decodes every reply directly as `?String` without
+    /// allocating `Value` objects. Ideal for batched `GET` / `HGET` pipelines.
+    ///
+    /// If any command returns a server error, remaining replies are drained cleanly so the
+    /// connection stays synchronized, and the first error is thrown.
+    + fn exec_strings() Array[?String] !Error {
+        let count = this.count
+        this.count = 0
+        if count == 0 : return .{}
+        if this.con.closed : throw .closed("The connection is closed")
+        this.con.flush() !>
+        let out = Array[?String].new(count)
+        let i: uint = 0
+        while i < count {
+            i++
+            let reply = this.con.receive_string_or_null() ! {
+                let err = E
+                if err is .server || err is .cluster {
+                    this.drain_remaining(count - i)
+                    throw err
+                }
+                this.con.tainted = true
+                throw err
+            }
+            out.append(reply)
+        }
+        return out
+    }
+
+    /// Sends every command added so far and decodes every reply directly as `int` without
+    /// allocating `Value` objects. Ideal for batched `INCR` / `DEL` / `EXISTS` pipelines.
+    + fn exec_ints() Array[int] !Error {
+        let count = this.count
+        this.count = 0
+        if count == 0 : return .{}
+        if this.con.closed : throw .closed("The connection is closed")
+        this.con.flush() !>
+        let out = Array[int].new(count)
+        let i: uint = 0
+        while i < count {
+            i++
+            let reply = this.con.receive_int() ! {
+                let err = E
+                if err is .server || err is .cluster {
+                    this.drain_remaining(count - i)
+                    throw err
+                }
+                this.con.tainted = true
+                throw err
+            }
+            out.append(reply)
+        }
+        return out
+    }
+
+    fn drain_remaining(remaining: uint) {
+        let r: uint = 0
+        while r++ < remaining {
+            this.discard_one_reply() ! {
+                this.con.tainted = true
+                return
             }
         }
         this.con.maybe_shrink_in()

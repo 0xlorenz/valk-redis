@@ -101,6 +101,18 @@ trait SetCommands {
         if keys.length == 0 : return 0
         return (this.set_operation("SDIFFSTORE", keys, to) !>).to_uint()
     }
+    /// Returns the cardinality of the intersection of `keys`, optionally stopping at `limit`
+    /// (0 is unlimited). Needs Redis 7.0 or newer.
+    + fn sintercard(keys: Array[String], limit: uint (0)) uint !Error {
+        if keys.length == 0 : return 0
+        let args = Array[String]{ "SINTERCARD", keys.length }
+        args.append_many(keys)
+        if limit > 0 {
+            args.append("LIMIT")
+            args.append(limit)
+        }
+        return (this.run(args) !>).to_uint()
+    }
 
     fn set_operation(command: String, keys: Array[String], to: String ("")) Value !Error {
         let args = Array[String]{ command }

@@ -14,6 +14,11 @@ extend Connection {
         this.run(args) !>
     }
 
+    /// Zero-copy variant of `queue` taking byte slices directly.
+    + fn queue_bytes(args: local &[local &[u8]]) !Error {
+        this.run_bytes(args) !>
+    }
+
     /// Runs the queued commands and returns their replies in order.
     ///
     /// Returns null when a key watched with `watch` changed, which is how a transaction that
@@ -60,5 +65,45 @@ extend Connection {
     + fn unwatch() !Error {
         this.run(.{ "UNWATCH" }) !>
         this.watching = false
+    }
+
+    /// Runs `action` inside a `MULTI`/`EXEC` transaction, automatically calling `discard` if
+    /// `action` throws an error.
+    + fn transaction(action: local fn(Connection)(!Error)) ?Array[Value] !Error {
+        this.multi() !>
+        action(this) ! {
+            if this.in_transaction : this.discard() _
+            throw E
+        }
+        return this.exec() !>
+    }
+
+    /// Optimistic-locking transaction helper: watches `keys`, runs `action`, and retries up to
+    /// `max_retries` times whenever `action` returns null (indicating a watched key changed and
+    /// `EXEC` was aborted).
+    ///
+    /// Inside `action`, read the watched keys, then run `con.multi()`, `con.queue(...)`, and
+    /// return `con.exec() !>` (or `con.transaction(...) !>`). Any thrown error or early return
+    /// automatically cleans up open `MULTI`/`WATCH` state.
+    + fn watch_transaction(keys: Array[String], action: local fn(Connection)(?Array[Value] !Error), max_retries: uint (16)) Array[Value] !Error {
+        let attempts: uint = 0
+        while true {
+            this.watch(keys) !>
+            let res = action(this) ! {
+                if this.in_transaction : this.discard() _
+                if this.watching : this.unwatch() _
+                throw E
+            }
+            if this.in_transaction : this.discard() _
+            if isset(res) {
+                if this.watching : this.unwatch() _
+                return res
+            }
+            if this.watching : this.unwatch() _
+            attempts++
+            if max_retries > 0 && attempts >= max_retries {
+                throw .server("Transaction aborted after %{attempts} watch conflicts", "TXCONFLICT")
+            }
+        }
     }
 }

@@ -17,6 +17,26 @@ trait ScriptCommands {
         return this.eval_command("EVALSHA", sha, keys, args) !>
     }
 
+    /// Read-only variant of `eval` (`EVAL_RO`, Redis 7.0+). May be routed to replicas on a cluster.
+    + fn eval_ro(source: String, keys: Array[String] (.{}), args: Array[String] (.{})) Value !Error {
+        return this.eval_command("EVAL_RO", source, keys, args) !>
+    }
+
+    /// Read-only variant of `evalsha` (`EVALSHA_RO`, Redis 7.0+). May be routed to replicas.
+    + fn evalsha_ro(sha: String, keys: Array[String] (.{}), args: Array[String] (.{})) Value !Error {
+        return this.eval_command("EVALSHA_RO", sha, keys, args) !>
+    }
+
+    /// Invokes a loaded Redis Function (`FCALL`, Redis 7.0+).
+    + fn fcall(function_name: String, keys: Array[String] (.{}), args: Array[String] (.{})) Value !Error {
+        return this.eval_command("FCALL", function_name, keys, args) !>
+    }
+
+    /// Read-only variant of `fcall` (`FCALL_RO`, Redis 7.0+). May be routed to replicas.
+    + fn fcall_ro(function_name: String, keys: Array[String] (.{}), args: Array[String] (.{})) Value !Error {
+        return this.eval_command("FCALL_RO", function_name, keys, args) !>
+    }
+
     fn eval_command(command: String, script: String, keys: Array[String], args: Array[String]) Value !Error {
         return this.run(eval_args(command, script, keys, args)) !>
     }
@@ -33,6 +53,55 @@ extend Connection {
     + fn script_exists(sha: String) bool !Error {
         let reply = this.run(.{ "SCRIPT", "EXISTS", sha }) !>
         return (reply.get(0) ! Value.null()).to_int() > 0
+    }
+
+    /// Returns whether the server has each script in `shas`, in order.
+    + fn script_exists_many(shas: Array[String]) Array[bool] !Error {
+        if shas.length == 0 : return .{}
+        let args = Array[String]{ "SCRIPT", "EXISTS" }
+        args.append_many(shas)
+        let reply = this.run(args) !>
+        let out = Array[bool].new(shas.length)
+        each reply.to_array() as item {
+            out.append(item.to_int() > 0)
+        }
+        return out
+    }
+
+    /// Removes all scripts from the server script cache (`SCRIPT FLUSH`).
+    + fn script_flush(async_mode: bool (false)) !Error {
+        if async_mode : this.run(.{ "SCRIPT", "FLUSH", "ASYNC" }) !>
+        else : this.run(.{ "SCRIPT", "FLUSH" }) !>
+    }
+
+    /// Loads a Redis Functions library and returns its library name (`FUNCTION LOAD`, Redis 7.0+).
+    + fn function_load(code: String, replace: bool (false)) String !Error {
+        let args = Array[String]{ "FUNCTION", "LOAD" }
+        if replace : args.append("REPLACE")
+        args.append(code)
+        return (this.run(args) !>).to_string()
+    }
+
+    /// Deletes a loaded Redis Functions library (`FUNCTION DELETE`, Redis 7.0+).
+    + fn function_delete(library_name: String) !Error {
+        this.run(.{ "FUNCTION", "DELETE", library_name }) !>
+    }
+
+    /// Deletes all loaded Redis Functions libraries (`FUNCTION FLUSH`, Redis 7.0+).
+    + fn function_flush(async_mode: bool (false)) !Error {
+        if async_mode : this.run(.{ "FUNCTION", "FLUSH", "ASYNC" }) !>
+        else : this.run(.{ "FUNCTION", "FLUSH" }) !>
+    }
+
+    /// Lists loaded Redis Functions libraries (`FUNCTION LIST`, Redis 7.0+).
+    + fn function_list(library_name: String (""), with_code: bool (false)) Value !Error {
+        let args = Array[String]{ "FUNCTION", "LIST" }
+        if library_name.length > 0 {
+            args.append("LIBRARYNAME")
+            args.append(library_name)
+        }
+        if with_code : args.append("WITHCODE")
+        return this.run(args) !>
     }
 }
 
@@ -79,6 +148,16 @@ fn eval_args(command: String, script: String, keys: Array[String], args: Array[S
         return con.run(eval_args("EVALSHA", this.sha, keys, args)) ! {
             if E is .server && E.error_code == "NOSCRIPT" {
                 return con.run(eval_args("EVAL", this.source, keys, args)) !>
+            }
+            throw E
+        }
+    }
+
+    /// Read-only variant of `run`: tries `EVALSHA_RO` and falls back to `EVAL_RO` (Redis 7.0+).
+    + fn run_ro(con: Client, keys: Array[String] (.{}), args: Array[String] (.{})) Value !Error {
+        return con.run(eval_args("EVALSHA_RO", this.sha, keys, args)) ! {
+            if E is .server && E.error_code == "NOSCRIPT" {
+                return con.run(eval_args("EVAL_RO", this.source, keys, args)) !>
             }
             throw E
         }

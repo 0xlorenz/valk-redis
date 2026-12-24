@@ -51,9 +51,10 @@ on their own: `con.set("n", 42)` and `con.run(.{ "EXPIRE", key, 60 })` need no f
 // host, port, password, database, username, connect timeout in ms, protocol
 let con = redis.connect("127.0.0.1", 6379, "secret", 0, "", 5000, 3) ! panic("%{E.message}")
 
-// Or from a URL: rediss:// connects over TLS, unix:// over a Unix domain socket
+// Or from a URL: rediss:// connects over TLS, unix:// or redis+unix:// over a Unix domain socket
 let con = redis.connect_url("rediss://default:secret@cache.example.com:6380/2") ! panic("%{E.message}")
 let con = redis.connect_url("unix://:secret@/var/run/redis/redis.sock?db=2") ! panic("%{E.message}")
+let con = redis.connect_url("redis+unix:///var/run/redis/redis.sock?db=2") ! panic("%{E.message}")
 
 // Or directly over a Unix domain socket
 let con = redis.connect_unix("/var/run/redis/redis.sock", "secret", 2) ! panic("%{E.message}")
@@ -75,9 +76,9 @@ user. `protocol` 3 asks for RESP3, which gives maps, sets, doubles, streamed rep
 out-of-band pushes their own types, and lets a subscribed connection keep running ordinary
 commands. Every method of this package works the same on both protocols.
 
-URLs accept unified query parameters across `redis://`, `rediss://`, and `unix://`: `db`,
-`username`, `password`, `protocol` (`2` or `3`), `client_name`, `read_timeout_ms`, and
-`write_timeout_ms`.
+URLs accept unified query parameters across `redis://`, `rediss://`, `unix://`, and
+`redis+unix://`: `db`, `username`, `password`, `protocol` (`2` or `3`), `client_name`,
+`read_timeout_ms`, and `write_timeout_ms`.
 
 Once the connection is up, `read_timeout_ms` and `write_timeout_ms` default to 0 (wait forever)
 so that blocking commands such as `blpop` work; set them on `Config` or call
@@ -177,10 +178,12 @@ A pipeline sends the commands of every node in one go and returns the replies in
 
 ```rust
 let pipe = cluster.pipeline()
-pipe.add(.{ "SET", "a", 1 })
-pipe.add(.{ "SET", "b", 2 })
+pipe.set("a", "1").set("b", "2").get("a")
 let replies = pipe.exec() ! panic("%{E.message}")
 ```
+
+For multi-key operations across arbitrary slots, `mget_batch`, `mset_batch`, `del_batch`, and
+`unlink_batch` automatically group keys per node over a pipeline.
 
 A transaction, a blocking command or a subscription needs one connection: `connection_for`
 takes one to the primary of a key, and `put` gives it back. The keys of a transaction share the
@@ -194,8 +197,8 @@ con.queue(.{ "INCR", "{user:1}:visits" }) ! panic("%{E.message}")
 con.exec() ! panic("%{E.message}")
 ```
 
-`keys`, `dbsize`, `scan_iter`, `flushdb` and `script_load` cover every primary, and
-`run_on_primaries` runs any command on each of them. A cluster client belongs to one thread,
+`keys`, `dbsize`, `scan_iter`, `flushdb`, `script_load`, and `function_load` cover every primary,
+and `run_on_primaries` runs any command on each of them. A cluster client belongs to one thread,
 like a pool; the coroutines of that thread can share it.
 
 ## Pools
@@ -219,8 +222,10 @@ throws `timeout` after `wait_timeout_ms`. Waiting yields to the other coroutines
 and wakes immediately when a connection returns. `max_idle` caps how many connections are kept
 when they are given back; `max_idle_time_ms` and `max_lifetime_ms` evict stale or aging
 connections; `check_on_get` pings an idle connection first, which costs a round trip and catches
-one the server dropped. `pool.with(...)` borrows a connection, runs a callback, and always
-returns it; `pool.close()` shuts the pool down and wakes any waiting callers.
+one the server dropped. `pool.with(...)` / `pool.with_client(...)` borrows a connection, runs a
+non-allocating `local fn` callback, and always returns it; `pool.stats()` reports pool counters
+(`size`, `in_use`, `idle`, `waiters`, `hits`, `misses`, `timeouts`, `created`, `closed_count`);
+`pool.close()` shuts the pool down and wakes any waiting callers.
 
 Dirty connections — closed, `tainted` (after a timeout or protocol error), inside an open
 `MULTI`/`WATCH`, holding unsent pipeline bytes or unread pushes, still subscribed, or switched
@@ -239,11 +244,13 @@ provides zero-copy, buffer-reusing, and streaming APIs that avoid intermediate `
 // Zero-copy byte-slice arguments (no Array[String] or String copies)
 con.set_bytes("blob:1", payload_bytes, 60) ! panic("%{E.message}")
 let raw = con.get_bytes("blob:1") ! panic("%{E.message}")              // ?ByteBuffer
+con.hset_bytes("hash:1", "field", payload_bytes) ! panic("%{E.message}")
 con.run_bytes(.{ "SET", "k", "v" }) ! panic("%{E.message}")
 
 // Reusable buffer and fixed stack-buffer reads
 let buf = ByteBuffer.new(4096)
 if con.get_into("blob:1", buf) ! panic("%{E.message}") { /* use buf */ }
+if con.hget_into("hash:1", "field", buf) ! panic("%{E.message}") { /* use buf */ }
 let stack_buf = [u8]{ 0 x 256 }
 let len = con.get_in("small:key", stack_buf) ! panic("%{E.message}")   // ?uint
 
@@ -281,13 +288,18 @@ answer, such as `WRONGTYPE` or `NOSCRIPT`.
 ## Pipelines
 
 A pipeline pays for one round trip instead of one per command. Typed helpers encode directly into
-the output buffer with zero argument allocations, and `exec_discard()` drains replies without
-allocating `Array[Value]`:
+the output buffer with zero argument allocations; `exec_strings()` and `exec_ints()` decode
+homogenous replies directly without allocating `Value` objects, and `exec_discard()` drains
+replies without allocating `Array[Value]`:
 
 ```rust
 let pipe = con.pipeline()
 pipe.set("a", "1").incr("a").get("a")
 let replies = pipe.exec() ! panic("%{E.message}")
+
+// Direct-decoded batched reads / counters without Value allocations
+let values = con.pipeline().get("k1").get("k2").exec_strings() ! panic("%{E.message}")
+let counts = con.pipeline().incr("c1").incr("c2").exec_ints() ! panic("%{E.message}")
 
 // Write-only batch discarding replies without allocating Value objects
 con.pipeline().set("k1", "v1").set("k2", "v2").exec_discard() ! panic("%{E.message}")
@@ -307,9 +319,11 @@ if !isset(replies) : println("balance changed, try again")
 ```
 
 `exec` returns null when a watched key changed, which is how a transaction that has to be
-retried is told apart from one that ran.
+retried is told apart from one that ran. `con.transaction(fn)` wraps `MULTI`/`EXEC` with
+automatic `DISCARD` on error, and `con.watch_transaction(keys, fn)` retries optimistic-lock
+conflicts automatically.
 
-## Scripts
+## Scripts and Functions
 
 ```rust
 global take_token: redis.Script (redis.Script.new("
@@ -322,8 +336,9 @@ global take_token: redis.Script (redis.Script.new("
 let left = take_token.run(con, .{ "tokens" }, .{ "10" }) ! panic("%{E.message}")
 ```
 
-A `Script` sends its body once and runs it by SHA-1 afterwards, and sends it again by itself
-when the server has forgotten it.
+A `Script` sends its body once and runs it by SHA-1 afterwards (`run` / `run_ro`), and sends it
+again by itself when the server has forgotten it. Redis 7.0+ Functions are supported via
+`function_load`, `function_list`, `function_delete`, `function_flush`, `fcall`, and `fcall_ro`.
 
 ## Publish and subscribe
 
@@ -339,9 +354,27 @@ while true {
 
 `psubscribe` subscribes to patterns such as `jobs.*`, and the message then also carries the
 pattern that matched. `ssubscribe`, `sunsubscribe`, and `spublish` support Redis 7.0+ sharded
-pub/sub (`smessage`). On RESP2 a subscribed connection only accepts subscribe, unsubscribe and
-ping commands (including `con.ping()`), so publish from a second connection; RESP3 has no such
-restriction.
+pub/sub (`smessage`). `pubsub_channels`, `pubsub_numsub`, `pubsub_numpat`,
+`pubsub_shardchannels`, and `pubsub_shardnumsub` inspect active subscriptions. On RESP2 a
+subscribed connection only accepts subscribe, unsubscribe and ping commands (including
+`con.ping()`), so publish from a second connection; RESP3 has no such restriction.
+
+On RESP3, `client_tracking_on` / `client_tracking_off` / `client_caching` enable server-assisted
+client-side caching, with invalidations read via `poll_invalidations`, `next_invalidation`, or
+raw `next_push`.
+
+## Data types
+
+Full typed command sets are included for Strings (`set_options`, `set_get`, `getrange`,
+`setrange`, `mget`/`mset`/`msetnx`), Keys (`copy_key`, `touch`, `dump`, `restore`,
+`memory_usage`), Hashes (`hget`/`hset`, `hrandfield`, `hexpire`/`httl`/`hpersist`), Lists
+(`lpush`/`rpush`, `lmove`/`blmove`, `lpos`, `linsert`), Sets (`sadd`, `sinter`/`sunion`/`sdiff`,
+`sintercard`), Sorted Sets (`zadd` with `nx`/`xx`/`gt`/`lt`/`ch`, `zrange*`, `bzpopmin`/`bzpopmax`,
+`zunion*`/`zinter*`/`zdiff*`), Streams (`xadd`, `xread*`, `xgroup_*`, `xpending*`, `xclaim`,
+`xautoclaim`, `xinfo_*`), Bitmaps (`setbit`, `getbit`, `bitcount`, `bitpos`, `bitop`),
+HyperLogLog (`pfadd`, `pfcount`, `pfmerge`), and Geospatial (`geoadd`, `geodist`, `geopos`,
+`geohash`, `geosearch`, `geosearchstore`), plus Server/Client/ACL helpers (`info`, `echo`,
+`client_*`, `acl_*`, `role`, `wait_replicas`).
 
 ## Streams
 
@@ -405,11 +438,17 @@ while true {
 Core commands work on every Redis and Valkey version. A few newer commands require a recent
 server:
 
-- **Redis 6.2+**: `getdel`, `getex`, `lmove`, `blmove`, `lpop_many`, `rpop_many`, `smismember`,
-  `zmscore`, `zrange(..., reverse: true)` / `zrange_with_scores(..., reverse: true)`,
-  `xautoclaim`, `xtrim_minid`, and `xpending_range` with `min_idle_ms`.
+- **Redis 6.2+**: `copy_key`, `getdel`, `getex`, `set_get`, `set_options` (`EXAT`/`PXAT`/`GET`),
+  `hrandfield*`, `lmove`, `blmove`, `lpop_many`, `rpop_many`, `smismember`, `zmscore`,
+  `zadd(..., gt/lt)`, `zrange(..., reverse: true)`, `zrangestore`, `zrandmember*`, `zunion`,
+  `zinter`, `zdiff*`, `geosearch`, `geosearchstore`, `xadd(..., nomkstream: true)`,
+  `xgroup_createconsumer`, `xautoclaim`, `xtrim_minid`, and `xpending_range` with `min_idle_ms`.
 - **Redis 7.0+**: `expire`/`pexpire`/`expire_at`/`pexpire_at` `nx`/`xx`/`gt`/`lt` condition
-  flags, and sharded pub/sub (`spublish`, `ssubscribe`, `sunsubscribe`).
+  flags, `expire_time`, `pexpire_time`, `sintercard`, `bitcount`/`bitpos` `by_bit`, `eval_ro`,
+  `evalsha_ro`, Redis Functions (`function_*`, `fcall`, `fcall_ro`), and sharded pub/sub
+  (`spublish`, `ssubscribe`, `sunsubscribe`, `pubsub_shard*`).
+- **Redis 7.4+**: hash field expiration (`hexpire`, `hpexpire`, `hexpire_at`, `hpexpire_at`,
+  `httl`, `hpttl`, `hpersist`).
 
 ## Errors
 

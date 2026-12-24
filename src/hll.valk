@@ -1,0 +1,26 @@
+trait HyperLogLogCommands {
+
+    /// Adds `elements` to the HyperLogLog stored at `key` and returns whether its internal
+    /// cardinality estimate changed.
+    + fn pfadd(key: String, elements: Array[String]) bool !Error {
+        let args = Array[String]{ "PFADD", key }
+        args.append_many(elements)
+        return (this.run(args) !>).to_int() > 0
+    }
+
+    /// Returns the approximated cardinality of the union of the HyperLogLogs at `keys`.
+    + fn pfcount(keys: Array[String]) uint !Error {
+        if keys.length == 0 : return 0
+        let args = Array[String]{ "PFCOUNT" }
+        args.append_many(keys)
+        return (this.run(args) !>).to_uint()
+    }
+
+    /// Merges multiple HyperLogLog values into `destination`.
+    + fn pfmerge(destination: String, sources: Array[String]) !Error {
+        if sources.length == 0 : return
+        let args = Array[String]{ "PFMERGE", destination }
+        args.append_many(sources)
+        this.run(args) !>
+    }
+}

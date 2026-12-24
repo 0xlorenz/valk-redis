@@ -1,0 +1,210 @@
+/// A geospatial item with longitude, latitude, and member name.
++ class GeoMember {
+    /// Longitude in degrees (-180 to 180).
+    + longitude: float
+    /// Latitude in degrees (-85.05112878 to 85.05112878).
+    + latitude: float
+    /// Member name.
+    + member: String
+}
+
+/// Longitude and latitude coordinates returned by `geopos` or `geosearch`.
++ class GeoPosition {
+    /// Longitude in degrees.
+    + longitude: float
+    /// Latitude in degrees.
+    + latitude: float
+}
+
+/// Search parameters for `geosearch` and `geosearchstore` (Redis 6.2+).
++ class GeoSearchOptions {
+    /// Center the search on an existing member in the key, or null to use `from_lon`/`from_lat`.
+    + from_member: ?String (null)
+    /// Center longitude when `from_member` is null.
+    + from_lon: float (0)
+    /// Center latitude when `from_member` is null.
+    + from_lat: float (0)
+    /// Circular search radius (> 0 uses `BYRADIUS`).
+    + by_radius: float (0)
+    /// Rectangular search width (> 0 with `by_box_height` > 0 uses `BYBOX`).
+    + by_box_width: float (0)
+    /// Rectangular search height.
+    + by_box_height: float (0)
+    /// Distance unit: `"m"`, `"km"`, `"ft"`, or `"mi"`.
+    + unit: String ("m")
+    /// Sort results nearest first.
+    + asc: bool (false)
+    /// Sort results farthest first.
+    + desc: bool (false)
+    /// Maximum number of results to return (0 is unlimited).
+    + count: uint (0)
+    /// Stop as soon as `count` matches are found, without sorting all matches.
+    + any: bool (false)
+    /// Include coordinates in each result (`geosearch` only).
+    + with_coord: bool (false)
+    /// Include distance from center in each result (`geosearch` only).
+    + with_dist: bool (false)
+    /// Include 52-bit geohash integer in each result (`geosearch` only).
+    + with_hash: bool (false)
+}
+
+/// One match returned by `geosearch`.
++ class GeoSearchResult {
+    /// Member name.
+    + member: String
+    /// Distance from center in the requested unit, when `with_dist` was true.
+    + distance: ?float (null)
+    /// Raw 52-bit geohash integer, when `with_hash` was true.
+    + hash: ?uint (null)
+    /// Coordinates of the member, when `with_coord` was true.
+    + position: ?GeoPosition (null)
+}
+
+trait GeoCommands {
+
+    /// Adds a geospatial item (longitude, latitude, member) to `key` and returns whether it is new
+    /// (or changed when `ch` is true).
+    + fn geoadd(key: String, longitude: float, latitude: float, member: String, nx: bool (false), xx: bool (false), ch: bool (false)) bool !Error {
+        let args = Array[String]{ "GEOADD", key }
+        if nx : args.append("NX")
+        else if xx : args.append("XX")
+        if ch : args.append("CH")
+        args.append(longitude.to_shortest_string())
+        args.append(latitude.to_shortest_string())
+        args.append(member)
+        return (this.run(args) !>).to_int() > 0
+    }
+
+    /// Adds several geospatial items to `key` and returns how many were added (or changed with `ch`).
+    + fn geoadd_many(key: String, members: Array[GeoMember], nx: bool (false), xx: bool (false), ch: bool (false)) uint !Error {
+        if members.length == 0 : return 0
+        let args = Array[String]{ "GEOADD", key }
+        if nx : args.append("NX")
+        else if xx : args.append("XX")
+        if ch : args.append("CH")
+        each members as item {
+            args.append(item.longitude.to_shortest_string())
+            args.append(item.latitude.to_shortest_string())
+            args.append(item.member)
+        }
+        return (this.run(args) !>).to_uint()
+    }
+
+    /// Returns the distance between `member1` and `member2` in `unit` (`"m"`, `"km"`, `"ft"`,
+    /// or `"mi"`), or null if either member is missing.
+    + fn geodist(key: String, member1: String, member2: String, unit: String ("m")) ?float !Error {
+        let reply = this.run(.{ "GEODIST", key, member1, member2, unit }) !>
+        if reply.is_null() : return null
+        return reply.to_float()
+    }
+
+    /// Returns the longitude and latitude of each member in `members`; missing members are null.
+    + fn geopos(key: String, members: Array[String]) Array[?GeoPosition] !Error {
+        if members.length == 0 : return .{}
+        let args = Array[String]{ "GEOPOS", key }
+        args.append_many(members)
+        let reply = this.run(args) !>
+        let out = Array[?GeoPosition].new(members.length)
+        each reply.to_array() as item {
+            if item.is_null() || item.count < 2 {
+                out.append(null)
+                continue
+            }
+            out.append(GeoPosition {
+                longitude: (item.get(0) ! Value.null()).to_float()
+                latitude: (item.get(1) ! Value.null()).to_float()
+            })
+        }
+        return out
+    }
+
+    /// Returns standard 11-character Geohash strings for each member; missing members are null.
+    + fn geohash(key: String, members: Array[String]) Array[?String] !Error {
+        if members.length == 0 : return .{}
+        let args = Array[String]{ "GEOHASH", key }
+        args.append_many(members)
+        return (this.run(args) !>).to_strings_or_null()
+    }
+
+    /// Searches a geospatial index by radius or bounding box. Needs Redis 6.2 or newer.
+    + fn geosearch(key: String, options: GeoSearchOptions) Array[GeoSearchResult] !Error {
+        let args = Array[String]{ "GEOSEARCH", key }
+        append_geosearch_args(args, options, true)
+        let reply = this.run(args) !>
+        let has_extra = options.with_coord || options.with_dist || options.with_hash
+        let out = Array[GeoSearchResult]{}
+        each reply.to_array() as item {
+            if !has_extra {
+                out.append(GeoSearchResult { member: item.to_string() })
+                continue
+            }
+            let res = GeoSearchResult {
+                member: (item.get(0) ! Value.null()).to_string()
+            }
+            let idx: uint = 1
+            if options.with_dist {
+                let d = item.get(idx++) ! Value.null()
+                if !d.is_null() : res.distance = d.to_float()
+            }
+            if options.with_hash {
+                let h = item.get(idx++) ! Value.null()
+                if !h.is_null() : res.hash = h.to_uint()
+            }
+            if options.with_coord {
+                let c = item.get(idx++) ! Value.null()
+                if !c.is_null() && c.count >= 2 {
+                    res.position = GeoPosition {
+                        longitude: (c.get(0) ! Value.null()).to_float()
+                        latitude: (c.get(1) ! Value.null()).to_float()
+                    }
+                }
+            }
+            out.append(res)
+        }
+        return out
+    }
+
+    /// Searches `source` like `geosearch` and stores the results in `destination`, returning the
+    /// number of stored elements. Needs Redis 6.2 or newer.
+    + fn geosearchstore(destination: String, source: String, options: GeoSearchOptions, store_dist: bool (false)) uint !Error {
+        let args = Array[String]{ "GEOSEARCHSTORE", destination, source }
+        append_geosearch_args(args, options, false)
+        if store_dist : args.append("STOREDIST")
+        return (this.run(args) !>).to_uint()
+    }
+}
+
+fn append_geosearch_args(args: Array[String], options: GeoSearchOptions, allow_with: bool) {
+    let from_member = options.from_member
+    if isset(from_member) {
+        args.append("FROMMEMBER")
+        args.append(from_member)
+    } else {
+        args.append("FROMLONLAT")
+        args.append(options.from_lon.to_shortest_string())
+        args.append(options.from_lat.to_shortest_string())
+    }
+    let unit = options.unit.length > 0 ? options.unit : "m"
+    if options.by_radius > 0 {
+        args.append("BYRADIUS")
+        args.append(options.by_radius.to_shortest_string())
+        args.append(unit)
+    } else {
+        args.append("BYBOX")
+        args.append(options.by_box_width.to_shortest_string())
+        args.append(options.by_box_height.to_shortest_string())
+        args.append(unit)
+    }
+    if options.asc : args.append("ASC")
+    else if options.desc : args.append("DESC")
+    if options.count > 0 {
+        args.append("COUNT")
+        args.append(options.count)
+        if options.any : args.append("ANY")
+    }
+    if allow_with {
+        if options.with_coord : args.append("WITHCOORD")
+        if options.with_dist : args.append("WITHDIST")
+        if options.with_hash : args.append("WITHHASH")
+    }
+}

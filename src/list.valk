@@ -22,6 +22,14 @@ trait ListCommands {
         args.append_many(values)
         return (this.run(args) !>).to_uint()
     }
+    /// Adds a value at the head of a list only if the key already exists and holds a list.
+    + fn lpushx(key: String, value: String) uint !Error {
+        return (this.run(.{ "LPUSHX", key, value }) !>).to_uint()
+    }
+    /// Adds a value at the tail of a list only if the key already exists and holds a list.
+    + fn rpushx(key: String, value: String) uint !Error {
+        return (this.run(.{ "RPUSHX", key, value }) !>).to_uint()
+    }
     /// Takes the first value off a list, or null when it is empty.
     + fn lpop(key: String) ?String !Error {
         return (this.run(.{ "LPOP", key }) !>).to_string_or_null()
@@ -61,6 +69,48 @@ trait ListCommands {
     /// Writes the value at an offset of a list. Throws `server` when the offset lies outside it.
     + fn lset(key: String, index: int, value: String) !Error {
         this.run(.{ "LSET", key, index, value }) !>
+    }
+    /// Inserts `element` before or after `pivot` in the list, returning the new length (or -1 if
+    /// `pivot` was not found, 0 if the key does not exist).
+    + fn linsert(key: String, before: bool, pivot: String, element: String) int !Error {
+        return (this.run(.{ "LINSERT", key, before ? "BEFORE" : "AFTER", pivot, element }) !>).to_int()
+    }
+    /// Returns the index of the first matching `element` in a list, or null when not found.
+    /// Needs Redis 6.0.6 or newer.
+    + fn lpos(key: String, element: String, rank: int (0), maxlen: uint (0)) ?uint !Error {
+        let args = Array[String]{ "LPOS", key, element }
+        if rank != 0 {
+            args.append("RANK")
+            args.append(rank)
+        }
+        if maxlen > 0 {
+            args.append("MAXLEN")
+            args.append(maxlen)
+        }
+        let reply = this.run(args) !>
+        if reply.is_null() : return null
+        return reply.to_uint()
+    }
+    /// Returns up to `count` matching indices of `element` in a list (0 returns all matches).
+    /// Needs Redis 6.0.6 or newer.
+    + fn lpos_many(key: String, element: String, count: uint (0), rank: int (0), maxlen: uint (0)) Array[uint] !Error {
+        let args = Array[String]{ "LPOS", key, element }
+        if rank != 0 {
+            args.append("RANK")
+            args.append(rank)
+        }
+        args.append("COUNT")
+        args.append(count)
+        if maxlen > 0 {
+            args.append("MAXLEN")
+            args.append(maxlen)
+        }
+        let reply = this.run(args) !>
+        let out = Array[uint]{}
+        each reply.to_array() as item {
+            out.append(item.to_uint())
+        }
+        return out
     }
     /// Keeps only the values between two offsets and removes the rest.
     + fn ltrim(key: String, start: int, stop: int) !Error {

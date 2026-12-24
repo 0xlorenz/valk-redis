@@ -1,6 +1,33 @@
 use valk.time
 use valk.sync
 
+/// Snapshot of connection pool health and usage counters returned by `Pool.stats()`.
++ class PoolStats {
+    /// Total live connections (idle plus in use).
+    + size: uint
+    /// Connections currently checked out.
+    + in_use: uint
+    /// Idle connections ready to be reused.
+    + idle: uint
+    /// Callers currently waiting for a connection.
+    + waiters: uint
+    /// Checkouts served from an idle connection.
+    + hits: uint
+    /// Checkouts that opened a new connection.
+    + misses: uint
+    /// Checkouts that timed out waiting for a connection.
+    + timeouts: uint
+    /// Total connections opened by this pool.
+    + created: uint
+    /// Total connections closed or evicted by this pool.
+    + closed_count: uint
+}
+
+class PoolWaiter {
+    waker: sync.Waker
+    done: bool (false)
+}
+
 /// A set of connections that are opened once and handed out as they are needed.
 ///
 /// A pool belongs to one thread, like the connections in it: a server that renders on several
@@ -41,7 +68,8 @@ use valk.sync
     /// Where the sentinels are, for a pool made with `from_sentinel`; null for a fixed server.
     ~ sentinel: ?SentinelConfig (null)
     idle: Array[Connection] (.{})
-    waiters: Array[sync.Waker] (.{})
+    waiters: Deque[PoolWaiter] (Deque[PoolWaiter].new())
+    waiter_count: uint (0)
     // Sends READONLY on every new connection, for reads from cluster replicas
     readonly: bool (false)
     /// How many connections the pool has: idle plus handed out.
@@ -50,6 +78,11 @@ use valk.sync
     ~ in_use: uint (0)
     /// Whether `close` was called on this pool.
     ~ closed: bool (false)
+    hits: uint (0)
+    misses: uint (0)
+    timeouts: uint (0)
+    created: uint (0)
+    closed_count: uint (0)
 
     /// Creates a pool. No connection is opened until the first `get`.
     + static fn new(config: Config, max_connections: uint (16), max_idle: uint (8)) Pool {
@@ -122,6 +155,7 @@ use valk.sync
                 con.checked_out = true
                 con.last_used_at_ms = now
                 this.in_use++
+                this.hits++
                 return con
             }
 
@@ -133,6 +167,7 @@ use valk.sync
                     this.wake_one()
                     throw E
                 }
+                this.created++
                 if this.closed {
                     con.close()
                     this.drop()
@@ -140,6 +175,7 @@ use valk.sync
                 }
                 con.checked_out = true
                 this.in_use++
+                this.misses++
                 return con
             }
 
@@ -148,6 +184,7 @@ use valk.sync
             if deadline > 0 {
                 let cur = time.mono_ms()
                 if cur >= deadline {
+                    this.timeouts++
                     throw .timeout("No connection came back within %{this.wait_timeout_ms}ms")
                 }
                 remaining_ms = deadline - cur
@@ -156,17 +193,42 @@ use valk.sync
                 time.sleep_ms(1)
                 continue
             }
-            this.waiters.append(waker)
+            let waiter = PoolWaiter { waker: waker }
+            this.waiters.push_back(waiter)
+            this.waiter_count++
             waker.wait(remaining_ms)
-            this.remove_waiter(waker)
+            if !waiter.done {
+                waiter.done = true
+                if this.waiter_count > 0 : this.waiter_count--
+            }
         }
     }
 
     /// Borrows a connection, runs `action`, and always returns the connection to the pool.
-    + fn with[T](action: fn(Connection)(T !Error)) T !Error {
+    + fn with[T](action: local fn(Connection)(T !Error)) T !Error {
         let con = this.get() !>
         defer this.put(con)
         return action(con) !>
+    }
+
+    /// Alias for `with`: borrows a connection, runs `action`, and always returns it to the pool.
+    + fn with_client[T](action: local fn(Connection)(T !Error)) T !Error {
+        return this.with[T](action) !>
+    }
+
+    /// Returns a snapshot of pool health and usage counters.
+    + fn stats() PoolStats {
+        return PoolStats {
+            size: this.size
+            in_use: this.in_use
+            idle: this.idle.length
+            waiters: this.waiter_count
+            hits: this.hits
+            misses: this.misses
+            timeouts: this.timeouts
+            created: this.created
+            closed_count: this.closed_count
+        }
     }
 
     /// Gives a connection back.
@@ -198,7 +260,9 @@ use valk.sync
             || con.watching
             || con.out.length > 0
             || con.pushes.length > 0
+            || con.invalidations.length > 0
             || con.subscriptions > 0
+            || con.tracking
             || con.db != this.config.db
             || this.is_expired(con, now, false)
         if dirty || this.idle.length >= this.max_idle {
@@ -243,27 +307,26 @@ use valk.sync
     }
 
     fn wake_one() {
-        let waker = this.waiters.pop_first() ! return
-        waker.wake()
+        while true {
+            let waiter = this.waiters.pop_front() ! return
+            if waiter.done : continue
+            waiter.done = true
+            if this.waiter_count > 0 : this.waiter_count--
+            waiter.waker.wake()
+            return
+        }
     }
 
     fn wake_all() {
-        each this.waiters as waker {
-            waker.wake()
-        }
-        this.waiters.clear()
-    }
-
-    fn remove_waiter(target: sync.Waker) {
-        let i: uint = 0
-        while i < this.waiters.length {
-            let item = this.waiters.get(i) ! break
-            if item == target {
-                this.waiters.remove(i)
-                return
+        while true {
+            let waiter = this.waiters.pop_front() ! break
+            if !waiter.done {
+                waiter.done = true
+                if this.waiter_count > 0 : this.waiter_count--
+                waiter.waker.wake()
             }
-            i++
         }
+        this.waiter_count = 0
     }
 
     fn open() Connection !Error {
@@ -281,5 +344,6 @@ use valk.sync
 
     fn drop() {
         if this.size > 0 : this.size--
+        this.closed_count++
     }
 }

@@ -1,0 +1,552 @@
+use redis
+
+test "Strings, keys, and server/client/ACL commands" {
+    let con = connect() ! { assert(false) return }
+    defer con.close()
+
+    // set_options: EX, NX, XX, GET, KEEPTTL, EXAT, PXAT
+    con.del_many(.{ "feat:s1", "feat:s2", "feat:copy", "feat:restored" }) _
+    let r1 = con.set_options("feat:s1", "v1", redis.SetOptions { expire_seconds: 60, nx: true }) ! { assert(false) return }
+    assert(r1.to_bool())
+    let r2 = con.set_options("feat:s1", "v2", redis.SetOptions { nx: true, get: true }) ! { assert(false) return }
+    assert(r2.to_string() == "v1")
+    let prev = con.set_get("feat:s1", "v2", 0, 0, false, true, true) ! { assert(false) return }
+    assert(prev == "v1")
+    assert((con.ttl("feat:s1") ! 0) > 0)
+    assert((con.expire_time("feat:s1") ! 0) > 0)
+    assert((con.pexpire_time("feat:s1") ! 0) > 0)
+
+    let future_sec = (con.time() ! 0) + 120
+    let r3 = con.set_options("feat:s2", "hello world", redis.SetOptions { expire_at_seconds: future_sec }) ! { assert(false) return }
+    assert(r3.to_bool())
+    assert((con.expire_time("feat:s2") ! 0) == future_sec.to(int))
+
+    // getrange / setrange
+    assert((con.getrange("feat:s2", 0, 4) ! "") == "hello")
+    assert((con.setrange("feat:s2", 6, "redis") ! 0) == 11)
+    assert((con.get("feat:s2") ! null) == "hello redis")
+
+    // copy_key, touch, memory_usage, dump, restore
+    assert(con.copy_key("feat:s2", "feat:copy") ! false)
+    assert((con.get("feat:copy") ! null) == "hello redis")
+    assert(!(con.copy_key("feat:s1", "feat:copy") ! true))
+    assert(con.copy_key("feat:s1", "feat:copy", null, true) ! false)
+    assert((con.get("feat:copy") ! null) == "v2")
+
+    assert(con.touch("feat:s1") ! false)
+    assert((con.touch_many(.{ "feat:s1", "feat:s2", "feat:missing" }) ! 0) == 2)
+    let mem_bytes = con.memory_usage("feat:s1") ! { assert(false) return }
+    assert(isset(mem_bytes) && mem_bytes > 0)
+    assert(!isset(con.memory_usage("feat:missing") ! 1))
+
+    let dumped = con.dump("feat:s2") ! { assert(false) return }
+    assert(isset(dumped))
+    if isset(dumped) {
+        con.restore("feat:restored", 60000, dumped, true) ! { println(E.message) assert(false) return }
+        assert((con.get("feat:restored") ! null) == "hello redis")
+        assert((con.pttl("feat:restored") ! 0) > 0)
+    }
+
+    // Server / Client / ACL commands
+    assert((con.echo("ping-echo") ! "") == "ping-echo")
+    assert((con.client_id() ! 0) > 0)
+    con.client_setname("feat-client") ! { assert(false) return }
+    assert((con.client_getname() ! null) == "feat-client")
+    assert((con.acl_whoami() ! "") == "default")
+    assert((con.acl_users() ! .{}).length > 0)
+    assert((con.acl_list() ! .{}).length > 0)
+    assert((con.role() ! redis.Value.null()).count > 0)
+    assert((con.wait_replicas(0, 100) ! 99) == 0)
+
+    con.del_many(.{ "feat:s1", "feat:s2", "feat:copy", "feat:restored" }) _
+}
+
+test "Hashes: hstrlen, hrandfield, and Redis 7.4 field expiration" {
+    let con = connect() ! { assert(false) return }
+    defer con.close()
+    con.del("feat:hash") _
+
+    con.hset_many("feat:hash", .{ "a" => "hello", "b" => "world!", "c" => "valk" }) ! { assert(false) return }
+    assert((con.hstrlen("feat:hash", "b") ! 0) == 6)
+    assert((con.hstrlen("feat:hash", "missing") ! 9) == 0)
+
+    let rf = con.hrandfield("feat:hash") ! { assert(false) return }
+    assert(isset(rf))
+    assert((con.hrandfields("feat:hash", 2) ! .{}).length == 2)
+    let rfv = con.hrandfields_with_values("feat:hash", 2) ! { assert(false) return }
+    assert(rfv.length == 2)
+
+    // Redis 7.4+ field expiration: HEXPIRE, HPEXPIRE, HEXPIREAT, HPEXPIREAT, HTTL, HPTTL, HPERSIST
+    let exp_res = con.hexpire("feat:hash", 60, .{ "a", "missing" }) ! { println(E.message) assert(false) return }
+    assert(exp_res.length == 2)
+    assert((exp_res.get(0) ! 0) == 1)
+    assert((exp_res.get(1) ! 0) == -2)
+
+    // NX fails on field that already has TTL, XX succeeds
+    let nx_res = con.hexpire("feat:hash", 30, .{ "a" }, true) ! { assert(false) return }
+    assert((nx_res.get(0) ! -9) == 0)
+    let xx_res = con.hpexpire("feat:hash", 45000, .{ "a" }, false, true) ! { assert(false) return }
+    assert((xx_res.get(0) ! 0) == 1)
+
+    let ttls = con.httl("feat:hash", .{ "a", "b", "missing" }) ! { assert(false) return }
+    assert((ttls.get(0) ! 0) > 0)
+    assert((ttls.get(1) ! 0) == -1)
+    assert((ttls.get(2) ! 0) == -2)
+
+    let pttls = con.hpttl("feat:hash", .{ "a" }) ! { assert(false) return }
+    assert((pttls.get(0) ! 0) > 0)
+
+    let pers = con.hpersist("feat:hash", .{ "a", "b" }) ! { assert(false) return }
+    assert((pers.get(0) ! 0) == 1)
+    assert((pers.get(1) ! 0) == -1)
+
+    let future_sec = (con.time() ! 0) + 120
+    let eat = con.hexpire_at("feat:hash", future_sec, .{ "b" }) ! { assert(false) return }
+    assert((eat.get(0) ! 0) == 1)
+    let peat = con.hpexpire_at("feat:hash", future_sec * 1000, .{ "c" }) ! { assert(false) return }
+    assert((peat.get(0) ! 0) == 1)
+
+    con.del("feat:hash") _
+}
+
+test "Lists, sets, and sorted sets extended commands" {
+    let con = connect() ! { assert(false) return }
+    defer con.close()
+
+    // Lists: lpushx, rpushx, linsert, lpos, lpos_many
+    con.del("feat:list") _
+    assert((con.lpushx("feat:list", "nope") ! 9) == 0)
+    assert((con.rpushx("feat:list", "nope") ! 9) == 0)
+    con.rpush_many("feat:list", .{ "a", "b", "c", "b", "d" }) ! { assert(false) return }
+    assert((con.lpushx("feat:list", "0") ! 0) == 6)
+    assert((con.rpushx("feat:list", "e") ! 0) == 7)
+    assert((con.linsert("feat:list", true, "c", "B2") ! 0) == 8)
+    assert((con.linsert("feat:list", false, "c", "C2") ! 0) == 9)
+
+    let first_b = con.lpos("feat:list", "b") ! { assert(false) return }
+    assert(isset(first_b) && first_b == 2)
+    let all_b = con.lpos_many("feat:list", "b", 0) ! { assert(false) return }
+    assert(all_b.length == 2)
+    let second_b = con.lpos("feat:list", "b", 2) ! { assert(false) return }
+    assert(isset(second_b) && second_b == 6)
+    con.del("feat:list") _
+
+    // Sets: sintercard
+    con.del_many(.{ "feat:sa", "feat:sb" }) _
+    con.sadd_many("feat:sa", .{ "1", "2", "3", "4" }) ! { assert(false) return }
+    con.sadd_many("feat:sb", .{ "2", "3", "4", "5" }) ! { assert(false) return }
+    assert((con.sintercard(.{ "feat:sa", "feat:sb" }) ! 0) == 3)
+    assert((con.sintercard(.{ "feat:sa", "feat:sb" }, 2) ! 0) == 2)
+    con.del_many(.{ "feat:sa", "feat:sb" }) _
+
+    // Sorted sets: zadd NX/XX/GT/LT/CH, lex, zrangestore, zrandmember, bzpop, zunion/zinter/zdiff
+    con.del_many(.{ "feat:z1", "feat:z2", "feat:zlex", "feat:zout" }) _
+    assert(con.zadd("feat:z1", 10, "a", true) ! false) // NX adds
+    assert(!(con.zadd("feat:z1", 20, "a", true) ! true)) // NX skips existing
+    assert(!(con.zadd("feat:z1", 5, "a", false, true, true, false, true) ! true)) // XX GT CH: 5 < 10 skipped
+    assert(con.zadd("feat:z1", 15, "a", false, true, true, false, true) ! false) // XX GT CH: 15 > 10 updated
+    assert((con.zscore("feat:z1", "a") ! 0) == 15)
+    assert(con.zadd("feat:z1", 8, "a", false, true, false, true, true) ! false) // XX LT CH: 8 < 15 updated
+    assert((con.zscore("feat:z1", "a") ! 0) == 8)
+
+    con.zadd_many("feat:z1", .{ "b" => 20, "c" => 30 }) ! { assert(false) return }
+    con.zadd_many("feat:z2", .{ "b" => 2, "c" => 3, "d" => 4 }) ! { assert(false) return }
+
+    assert((con.zunion(.{ "feat:z1", "feat:z2" }) ! .{}).length == 4)
+    assert((con.zinter(.{ "feat:z1", "feat:z2" }) ! .{}).length == 2)
+    let diff = con.zdiff(.{ "feat:z1", "feat:z2" }) ! { assert(false) return }
+    assert(diff.length == 1 && (diff.get(0) ! "") == "a")
+    assert((con.zdiffstore("feat:zout", .{ "feat:z1", "feat:z2" }) ! 0) == 1)
+
+    assert(isset(con.zrandmember("feat:z1") ! null))
+    assert((con.zrandmembers("feat:z1", 2) ! .{}).length == 2)
+    assert((con.zrandmembers_with_scores("feat:z1", 2) ! .{}).length == 2)
+
+    assert((con.zrangestore("feat:zout", "feat:z1", "10", "30", true, false, true) ! 0) == 2)
+
+    // Lex operations
+    con.zadd_many("feat:zlex", .{ "alpha" => 0, "beta" => 0, "gamma" => 0, "delta" => 0 }) ! { assert(false) return }
+    assert((con.zlexcount("feat:zlex", "[alpha", "[delta") ! 0) == 3)
+    let lex_asc = con.zrange_by_lex("feat:zlex", "[alpha", "[delta") ! { assert(false) return }
+    assert(lex_asc.length == 3 && (lex_asc.get(0) ! "") == "alpha")
+    let lex_rev = con.zrange_by_lex("feat:zlex", "[alpha", "[delta", 0, 2, true) ! { assert(false) return }
+    assert(lex_rev.length == 2 && (lex_rev.get(0) ! "") == "delta")
+    assert((con.zrem_by_lex("feat:zlex", "[beta", "[delta") ! 0) == 2)
+
+    // Blocking zpop
+    let popped_min = con.bzpopmin(.{ "feat:z1" }, 1.0) ! { assert(false) return }
+    assert(isset(popped_min) && popped_min.key == "feat:z1" && popped_min.member == "a" && popped_min.score == 8)
+    let popped_max = con.bzpopmax(.{ "feat:z1" }, 1.0) ! { assert(false) return }
+    assert(isset(popped_max) && popped_max.member == "c" && popped_max.score == 30)
+    assert(!isset(con.bzpopmin(.{ "feat:z_empty" }, 0.1) ! null))
+
+    con.del_many(.{ "feat:z1", "feat:z2", "feat:zlex", "feat:zout" }) _
+}
+
+test "Bitmaps, HyperLogLog, Geospatial, and Streams extended commands" {
+    let con = connect() ! { assert(false) return }
+    defer con.close()
+
+    // Bitmaps
+    con.del_many(.{ "feat:bm1", "feat:bm2", "feat:bm_out" }) _
+    assert(!(con.setbit("feat:bm1", 0, true) ! true))
+    assert(con.setbit("feat:bm1", 0, true) ! false)
+    assert(con.getbit("feat:bm1", 0) ! false)
+    assert(!(con.getbit("feat:bm1", 1) ! true))
+    con.setbit("feat:bm1", 7, true) ! { assert(false) return }
+    assert((con.bitcount("feat:bm1") ! 0) == 2)
+    assert((con.bitcount("feat:bm1", 0, 3, true) ! 0) == 1)
+    assert((con.bitpos("feat:bm1", true) ! -1) == 0)
+    assert((con.bitpos("feat:bm1", false) ! -1) == 1)
+    assert((con.bitpos("feat:bm1", true, 1, 7, true) ! -1) == 7)
+    con.setbit("feat:bm2", 7, true) ! { assert(false) return }
+    assert((con.bitop("AND", "feat:bm_out", .{ "feat:bm1", "feat:bm2" }) ! 0) == 1)
+    assert((con.bitcount("feat:bm_out") ! 0) == 1)
+    con.del_many(.{ "feat:bm1", "feat:bm2", "feat:bm_out" }) _
+
+    // HyperLogLog
+    con.del_many(.{ "feat:hll1", "feat:hll2", "feat:hll_m" }) _
+    assert(con.pfadd("feat:hll1", .{ "a", "b", "c" }) ! false)
+    assert(!(con.pfadd("feat:hll1", .{ "a", "b" }) ! true))
+    assert((con.pfcount(.{ "feat:hll1" }) ! 0) == 3)
+    con.pfadd("feat:hll2", .{ "c", "d", "e" }) ! { assert(false) return }
+    assert((con.pfcount(.{ "feat:hll1", "feat:hll2" }) ! 0) == 5)
+    con.pfmerge("feat:hll_m", .{ "feat:hll1", "feat:hll2" }) ! { assert(false) return }
+    assert((con.pfcount(.{ "feat:hll_m" }) ! 0) == 5)
+    con.del_many(.{ "feat:hll1", "feat:hll2", "feat:hll_m" }) _
+
+    // Geospatial
+    con.del_many(.{ "feat:geo", "feat:geo_out" }) _
+    assert(con.geoadd("feat:geo", 13.361389, 38.115556, "Palermo") ! false)
+    let added = con.geoadd_many("feat:geo", .{
+        redis.GeoMember { longitude: 15.087269, latitude: 37.502669, member: "Catania" }
+        redis.GeoMember { longitude: 13.583333, latitude: 37.316667, member: "Agrigento" }
+    }) ! { assert(false) return }
+    assert(added == 2)
+
+    let dist = con.geodist("feat:geo", "Palermo", "Catania", "km") ! { assert(false) return }
+    assert(isset(dist) && dist > 160 && dist < 170)
+    assert(!isset(con.geodist("feat:geo", "Palermo", "Missing", "km") ! 1.0))
+
+    let positions = con.geopos("feat:geo", .{ "Palermo", "Missing" }) ! { assert(false) return }
+    assert(positions.length == 2)
+    let p0 = positions.get(0) ! null
+    assert(isset(p0) && p0.longitude > 13.3 && p0.latitude > 38.1)
+    assert(!isset(positions.get(1) ! p0))
+
+    let hashes = con.geohash("feat:geo", .{ "Palermo", "Missing" }) ! { assert(false) return }
+    assert(isset(hashes.get(0) ! null))
+    assert(!isset(hashes.get(1) ! "x"))
+
+    let simple_search = con.geosearch("feat:geo", redis.GeoSearchOptions {
+        from_lon: 15.0
+        from_lat: 37.0
+        by_radius: 200
+        unit: "km"
+        asc: true
+    }) ! { println(E.message) assert(false) return }
+    assert(simple_search.length == 3)
+    assert((simple_search.get(0) ! { assert(false) return }).member == "Catania")
+
+    let full_search = con.geosearch("feat:geo", redis.GeoSearchOptions {
+        from_member: "Palermo"
+        by_box_width: 400
+        by_box_height: 400
+        unit: "km"
+        asc: true
+        count: 2
+        with_coord: true
+        with_dist: true
+        with_hash: true
+    }) ! { println(E.message) assert(false) return }
+    assert(full_search.length == 2)
+    let first_geo = full_search.get(0) ! { assert(false) return }
+    assert(first_geo.member == "Palermo")
+    assert(isset(first_geo.distance))
+    assert(isset(first_geo.hash))
+    assert(isset(first_geo.position))
+
+    let stored = con.geosearchstore("feat:geo_out", "feat:geo", redis.GeoSearchOptions {
+        from_member: "Palermo"
+        by_radius: 200
+        unit: "km"
+    }, true) ! { assert(false) return }
+    assert(stored == 3)
+    con.del_many(.{ "feat:geo", "feat:geo_out" }) _
+
+    // Streams extended: NOMKSTREAM, XGROUP CREATECONSUMER / SETID, XINFO STREAM/GROUPS/CONSUMERS
+    con.del("feat:st") _
+    assert((con.xadd("feat:st", .{ "k" => "v" }, "*", 0, true, true) ! "x") == "")
+    let sid = con.xadd("feat:st", .{ "k" => "1" }) ! { assert(false) return }
+    con.xgroup_create("feat:st", "g1", "0", false) ! { assert(false) return }
+    assert(con.xgroup_createconsumer("feat:st", "g1", "c1") ! false)
+    assert(!(con.xgroup_createconsumer("feat:st", "g1", "c1") ! true))
+    con.xgroup_setid("feat:st", "g1", sid) ! { assert(false) return }
+
+    let sinfo = con.xinfo_stream("feat:st") ! { assert(false) return }
+    assert((sinfo.get("length") ! redis.Value.null()).to_uint() == 1)
+    let ginfo = con.xinfo_groups("feat:st") ! { assert(false) return }
+    assert(ginfo.length == 1)
+    let cinfo = con.xinfo_consumers("feat:st", "g1") ! { assert(false) return }
+    assert(cinfo.length == 1)
+    con.del("feat:st") _
+}
+
+test "Scripts RO, Redis Functions, and Transactions helpers" {
+    let con = connect() ! { assert(false) return }
+    defer con.close()
+
+    // EVAL_RO, EVALSHA_RO, Script.run_ro, script_exists_many
+    con.set("feat:ro", "42") ! { assert(false) return }
+    let ro_script = redis.Script.new("return redis.call('GET', KEYS[1])")
+    let r1 = con.eval_ro(ro_script.source, .{ "feat:ro" }) ! { println(E.message) assert(false) return }
+    assert(r1.to_int() == 42)
+    let r2 = con.evalsha_ro(ro_script.sha, .{ "feat:ro" }) ! { assert(false) return }
+    assert(r2.to_int() == 42)
+    let r3 = ro_script.run_ro(con, .{ "feat:ro" }) ! { assert(false) return }
+    assert(r3.to_int() == 42)
+    let exists_flags = con.script_exists_many(.{ ro_script.sha, "0000000000000000000000000000000000000000" }) ! { assert(false) return }
+    assert(exists_flags.length == 2 && (exists_flags.get(0) ! false) == true && (exists_flags.get(1) ! true) == false)
+
+    // Redis Functions (Redis 7.0+)
+    let lib_code = "#!lua name=valk_feat_lib\nredis.register_function({function_name='feat_echo', callback=function(keys, args) return args[1] end, flags={'no-writes'}})"
+    let lib_name = con.function_load(lib_code, true) ! { println(E.message) assert(false) return }
+    assert(lib_name == "valk_feat_lib")
+    assert((con.fcall("feat_echo", .{}, .{ "hi" }) ! redis.Value.null()).to_string() == "hi")
+    assert((con.fcall_ro("feat_echo", .{}, .{ "hi-ro" }) ! redis.Value.null()).to_string() == "hi-ro")
+    let flist = con.function_list("valk_feat_lib", false) ! { assert(false) return }
+    assert(flist.count == 1)
+    con.function_delete("valk_feat_lib") ! { assert(false) return }
+
+    // Transactions: queue_bytes, transaction(), and watch_transaction()
+    con.set("feat:tx", "10") ! { assert(false) return }
+    let tx_res = con.transaction(fn(c: redis.Connection) !redis.Error {
+        c.queue_bytes(.{ "INCRBY", "feat:tx", "5" }) !>
+        c.queue(.{ "GET", "feat:tx" }) !>
+    }) ! { assert(false) return }
+    assert(isset(tx_res))
+    if isset(tx_res) {
+        assert(tx_res.length == 2)
+        assert((tx_res.get(1) ! redis.Value.null()).to_int() == 15)
+    }
+
+    // transaction() auto-discards if callback throws
+    let tx_failed = false
+    con.transaction(fn(c: redis.Connection) !redis.Error {
+        c.queue(.{ "SET", "feat:tx", "999" }) !>
+        throw .type("abort")
+    }) ! {
+        assert(E is .type)
+        tx_failed = true
+    }
+    assert(tx_failed)
+    assert(!con.in_transaction)
+    assert((con.get("feat:tx") ! null) == "15")
+
+    // watch_transaction retries automatically on conflict
+    let other = connect() ! { assert(false) return }
+    defer other.close()
+    let tries = Array[uint]{ 0 }
+    let wt_res = con.watch_transaction(.{ "feat:tx" }, fn(c: redis.Connection) ?Array[redis.Value] !redis.Error {
+        let n = (tries.get(0) ! 0) + 1
+        tries.set(0, n) _
+        let cur = (c.get("feat:tx") !> ?? "0").to_int() ! 0
+        if n == 1 {
+            // Simulate concurrent modification on first attempt
+            other.set("feat:tx", "20") !>
+        }
+        return c.transaction(fn(tc: redis.Connection) !redis.Error {
+            tc.queue(.{ "SET", "feat:tx", cur + 1 }) !>
+        }) !>
+    }, 5) ! { println(E.message) assert(false) return }
+    assert((tries.get(0) ! 0) == 2)
+    assert(wt_res.length == 1)
+    assert((con.get("feat:tx") ! null) == "21")
+
+    // watch_transaction throws TXCONFLICT when retries are exhausted
+    let conflict_err = false
+    con.watch_transaction(.{ "feat:tx" }, fn(c: redis.Connection) ?Array[redis.Value] !redis.Error {
+        other.incr("feat:tx") !>
+        return c.transaction(fn(tc: redis.Connection) !redis.Error {
+            tc.queue(.{ "SET", "feat:tx", "never" }) !>
+        }) !>
+    }, 2) ! {
+        assert(E is .server && E.error_code == "TXCONFLICT")
+        conflict_err = true
+    }
+    assert(conflict_err)
+
+    con.del_many(.{ "feat:ro", "feat:tx" }) _
+}
+
+test "Client-side caching (RESP3 tracking), Pub/Sub introspection, Pipeline fast exec, Pool stats, redis+unix URL" {
+    // redis+unix:// URL parsing
+    let ucfg = redis.config_from_url("redis+unix:///tmp/r.sock?db=4&protocol=3&client_name=uapp") ! { assert(false) return }
+    assert(ucfg.unix_socket == "/tmp/r.sock")
+    assert(ucfg.db == 4)
+    assert(ucfg.protocol == 3)
+    assert(ucfg.client_name == "uapp")
+
+    // Fast byte-slice commands + Pipeline exec_strings / exec_ints
+    let con = connect() ! { assert(false) return }
+    defer con.close()
+    con.del_many(.{ "feat:fb", "feat:fh", "feat:ps1", "feat:ps2", "feat:pi1" }) _
+
+    assert(con.set_bytes("feat:fb", "xyz") ! false)
+    assert(con.exists_bytes("feat:fb") ! false)
+    assert(con.del_bytes("feat:fb") ! false)
+    assert(!(con.exists_bytes("feat:fb") ! true))
+
+    assert(con.hset_bytes("feat:fh", "k", "val-bytes") ! false)
+    let hbuf = ByteBuffer.new()
+    assert(con.hget_into("feat:fh", "k", hbuf) ! false)
+    assert(hbuf == "val-bytes")
+    con.del("feat:fh") _
+
+    con.set("feat:ps1", "one") ! { assert(false) return }
+    let spipe = con.pipeline()
+    spipe.get_bytes("feat:ps1").get("feat:ps2")
+    let sres = spipe.exec_strings() ! { assert(false) return }
+    assert(sres.length == 2)
+    assert((sres.get(0) ! null) == "one")
+    assert(!isset(sres.get(1) ! "x"))
+
+    // exec_strings drains remaining replies cleanly on server error
+    con.rpush("feat:ps2", "list-val") ! { assert(false) return }
+    let epipe = con.pipeline()
+    epipe.get("feat:ps2").get("feat:ps1")
+    let got_wrongtype = false
+    epipe.exec_strings() ! {
+        assert(E is .server && E.error_code == "WRONGTYPE")
+        got_wrongtype = true
+    }
+    assert(got_wrongtype)
+    assert(!con.tainted && con.ping())
+
+    let ipipe = con.pipeline()
+    ipipe.incr("feat:pi1").incr_by("feat:pi1", 9).exists("feat:pi1").ttl("feat:pi1").del_bytes("feat:pi1")
+    let ires = ipipe.exec_ints() ! { assert(false) return }
+    assert(ires.length == 5)
+    assert((ires.get(0) ! 0) == 1)
+    assert((ires.get(1) ! 0) == 10)
+    assert((ires.get(2) ! 0) == 1)
+    assert((ires.get(3) ! 0) == -1)
+    assert((ires.get(4) ! 0) == 1)
+    con.del_many(.{ "feat:ps1", "feat:ps2", "feat:pi1" }) _
+
+    // Pub/Sub introspection
+    let sub = connect() ! { assert(false) return }
+    defer sub.close()
+    sub.subscribe(.{ "feat:ch1" }) ! { assert(false) return }
+    sub.psubscribe(.{ "feat:pat.*" }) ! { assert(false) return }
+    sub.ssubscribe(.{ "feat:sch1" }) ! { assert(false) return }
+    assert((con.pubsub_channels("feat:*") ! .{}).length >= 1)
+    let numsub = con.pubsub_numsub(.{ "feat:ch1", "feat:none" }) ! { assert(false) return }
+    assert((numsub.get("feat:ch1") ! 0) >= 1)
+    assert((con.pubsub_numpat() ! 0) >= 1)
+    assert((con.pubsub_shardchannels("feat:*") ! .{}).length >= 1)
+    let snumsub = con.pubsub_shardnumsub(.{ "feat:sch1" }) ! { assert(false) return }
+    assert((snumsub.get("feat:sch1") ! 0) >= 1)
+    sub.unsubscribe() _
+    sub.punsubscribe() _
+    sub.sunsubscribe() _
+
+    // RESP3 Client-Side Caching (CLIENT TRACKING + invalidation pushes)
+    let csc = connect(3) ! { assert(false) return }
+    defer csc.close()
+    con.set("feat:csc", "v1") ! { assert(false) return }
+    csc.client_tracking_on() ! { println(E.message) assert(false) return }
+    assert(csc.tracking)
+    assert((csc.get("feat:csc") ! null) == "v1")
+    // Modifying the tracked key from another connection sends an out-of-band invalidation push
+    con.set("feat:csc", "v2") ! { assert(false) return }
+    let inv = csc.next_invalidation(2000) ! { println(E.message) assert(false) return }
+    assert(isset(inv) && !inv.flush_all && inv.keys.length == 1 && (inv.keys.get(0) ! "") == "feat:csc")
+
+    // Also verify poll_invalidations() drains invalidations received during another command
+    assert((csc.get("feat:csc") ! null) == "v2")
+    con.set("feat:csc", "v3") ! { assert(false) return }
+    assert(csc.ping())
+    let polled = csc.poll_invalidations()
+    assert(polled.length == 1 && (polled.get(0) ! { assert(false) return }).keys.length == 1)
+
+    // Verify next_push() returns raw push frame
+    assert((csc.get("feat:csc") ! null) == "v3")
+    con.set("feat:csc", "v4") ! { assert(false) return }
+    let raw_push = csc.next_push(2000) ! { assert(false) return }
+    assert(isset(raw_push) && raw_push.type == redis.TYPE.push)
+
+    csc.client_tracking_off() ! { assert(false) return }
+    assert(!csc.tracking)
+    con.del("feat:csc") _
+
+    // Pool.stats() and Pool.with_client() + tracked connection eviction
+    let pool = redis.Pool.new(test_config(), 2, 2)
+    pool.wait_timeout_ms = 50
+    let wc_res = pool.with_client[String](fn(c: redis.Connection) String !redis.Error {
+        return c.echo("via-pool") !>
+    }) ! { assert(false) return }
+    assert(wc_res == "via-pool")
+    let st1 = pool.stats()
+    assert(st1.created == 1 && st1.misses == 1 && st1.hits == 0 && st1.idle == 1 && st1.in_use == 0)
+
+    let c_hit = pool.get() ! { assert(false) return }
+    let st2 = pool.stats()
+    assert(st2.hits == 1 && st2.in_use == 1 && st2.idle == 0)
+    // Enabling tracking marks connection dirty so put() closes it
+    c_hit.client_tracking_on() ! { assert(false) return }
+    pool.put(c_hit)
+    assert(c_hit.closed)
+    let st3 = pool.stats()
+    assert(st3.closed_count == 1 && st3.size == 0)
+    pool.close()
+}
+
+test "Cluster multi-key batching, typed ClusterPipeline, and extended commands" {
+    let cluster = connect_cluster() ! { assert(false) return }
+    defer cluster.close()
+
+    // Cross-slot batching across multiple keys in different slots
+    let m: Map[String] = .{}
+    let keys = Array[String]{}
+    let i: uint = 0
+    while i < 20 {
+        let k = "feat:batch:%{i}"
+        m.set(k, "val-%{i}")
+        keys.append(k)
+        i++
+    }
+    cluster.mset_batch(m) ! { println(E.message) assert(false) return }
+    keys.append("feat:batch:missing")
+    let got = cluster.mget_batch(keys) ! { println(E.message) assert(false) return }
+    assert(got.length == 21)
+    assert((got.get(0) ! null) == "val-0")
+    assert((got.get(19) ! null) == "val-19")
+    assert(!isset(got.get(20) ! "x"))
+
+    // Typed ClusterPipeline + exec_discard
+    let cpipe = cluster.pipeline()
+    cpipe.set("feat:cp:a", "10").incr("feat:cp:a").get("feat:cp:a").hset("feat:cp:h", "f", "v").hget("feat:cp:h", "f").ping()
+    let creplies = cpipe.exec() ! { assert(false) return }
+    assert(creplies.length == 6)
+    assert((creplies.get(2) ! redis.Value.null()).to_int() == 11)
+    assert((creplies.get(4) ! redis.Value.null()).to_string() == "v")
+    assert((creplies.get(5) ! redis.Value.null()).to_string() == "PONG")
+
+    cluster.pipeline().del("feat:cp:a").del("feat:cp:h").exec_discard() ! { assert(false) return }
+    assert((cluster.del_batch(keys) ! 0) == 20)
+
+    // Bitmaps, HLL, Geo on Cluster
+    cluster.setbit("feat:cbm", 3, true) ! { assert(false) return }
+    assert(cluster.getbit("feat:cbm", 3) ! false)
+    assert(cluster.pfadd("feat:chll", .{ "x", "y" }) ! false)
+    assert((cluster.pfcount(.{ "feat:chll" }) ! 0) == 2)
+    assert(cluster.geoadd("feat:cgeo", 13.361389, 38.115556, "Palermo") ! false)
+    assert((cluster.unlink_batch(.{ "feat:cbm", "feat:chll", "feat:cgeo" }) ! 0) == 3)
+
+    // Cluster Redis Functions
+    let clib = "#!lua name=valk_cfeat_lib\nredis.register_function({function_name='cfeat_ping', callback=function(keys, args) return 'ok' end, flags={'no-writes'}})"
+    assert((cluster.function_load(clib, true) ! "") == "valk_cfeat_lib")
+    assert((cluster.fcall_ro("cfeat_ping", .{ "feat:ck" }) ! redis.Value.null()).to_string() == "ok")
+    cluster.function_delete("valk_cfeat_lib") ! { assert(false) return }
+}

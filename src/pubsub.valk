@@ -11,6 +11,14 @@
     + data: String
 }
 
+/// A client-side caching invalidation push received when `CLIENT TRACKING` is enabled (RESP3).
++ class Invalidation {
+    /// True when Redis asked the client to flush its entire local cache (null key list).
+    + flush_all: bool (false)
+    /// Keys whose cached values were invalidated.
+    + keys: Array[String] (.{})
+}
+
 trait PublishCommands {
     /// Publishes a message and returns how many subscribers the server handed it to.
     ///
@@ -79,7 +87,7 @@ extend Connection {
     /// ```
     + fn next_message(timeout_ms: uint (0)) ?Message !Error {
         while true {
-            let queued = this.pushes.pop_first() ! {
+            let queued = this.pushes.pop_front() ! {
                 // Nothing waiting: read from the socket, with the caller's timeout on the first
                 // bytes only, so that a message is never left half read
                 if this.data_in.length == this.read_offset {
@@ -95,6 +103,139 @@ extend Connection {
             let message = this.handle_message(queued)
             if isset(message) : return message
         }
+    }
+
+    /// Waits for and returns the next raw RESP3 push (or pub/sub frame) without filtering.
+    ///
+    /// Returns null when `timeout_ms` passes without one; 0 waits forever.
+    + fn next_push(timeout_ms: uint (0)) ?Value !Error {
+        let queued = this.pushes.pop_front() ! {
+            if this.data_in.length == this.read_offset {
+                let arrived = this.wait_for_bytes(timeout_ms) !>
+                if !arrived : return null
+            }
+            let value = this.read_value(0) !>
+            this.maybe_shrink_in()
+            return value
+        }
+        return queued
+    }
+
+    /// Enables server-assisted client-side caching (`CLIENT TRACKING ON`).
+    ///
+    /// On RESP3, invalidations arrive out-of-band and are read with `poll_invalidations` or
+    /// `next_invalidation`. For RESP2 (or redirected RESP3), pass another connection's `client_id`
+    /// in `redirect_id`.
+    + fn client_tracking_on(bcast: bool (false), prefixes: Array[String] (.{}), optin: bool (false), optout: bool (false), noloop: bool (false), redirect_id: uint (0)) !Error {
+        let args = Array[String]{ "CLIENT", "TRACKING", "ON" }
+        if redirect_id > 0 {
+            args.append("REDIRECT")
+            args.append(redirect_id)
+        }
+        if bcast : args.append("BCAST")
+        each prefixes as p {
+            args.append("PREFIX")
+            args.append(p)
+        }
+        if optin : args.append("OPTIN")
+        else if optout : args.append("OPTOUT")
+        if noloop : args.append("NOLOOP")
+        this.run(args) !>
+        this.tracking = true
+    }
+
+    /// Disables server-assisted client-side caching (`CLIENT TRACKING OFF`).
+    + fn client_tracking_off() !Error {
+        this.run(.{ "CLIENT", "TRACKING", "OFF" }) !>
+        this.tracking = false
+    }
+
+    /// Controls whether the next command is tracked when `OPTIN` or `OPTOUT` tracking is active
+    /// (`CLIENT CACHING YES|NO`).
+    + fn client_caching(yes: bool) !Error {
+        this.run(.{ "CLIENT", "CACHING", yes ? "YES" : "NO" }) !>
+    }
+
+    /// Drains and returns all queued `invalidate` push messages without blocking on the socket.
+    ///
+    /// Non-invalidation pushes remain queued for `next_message` / `next_push`.
+    + fn poll_invalidations() Array[Invalidation] {
+        let out = Array[Invalidation]{}
+        while this.invalidations.length > 0 {
+            let inv = this.invalidations.pop_front() ! break
+            out.append(inv)
+        }
+        let n = this.pushes.length
+        let i: uint = 0
+        while i++ < n {
+            let push = this.pushes.pop_front() ! break
+            let inv = parse_invalidation(push)
+            if isset(inv) : out.append(inv)
+            else : this.pushes.push_back(push)
+        }
+        return out
+    }
+
+    /// Waits for the next `invalidate` push message (from `CLIENT TRACKING` on RESP3).
+    ///
+    /// Returns null when `timeout_ms` passes without one; 0 waits forever.
+    + fn next_invalidation(timeout_ms: uint (0)) ?Invalidation !Error {
+        while true {
+            let inv = this.invalidations.pop_front() ! {
+                let n = this.pushes.length
+                let i: uint = 0
+                while i++ < n {
+                    let push = this.pushes.pop_front() ! break
+                    let parsed = parse_invalidation(push)
+                    if isset(parsed) : return parsed
+                    this.pushes.push_back(push)
+                }
+                if this.data_in.length == this.read_offset {
+                    let arrived = this.wait_for_bytes(timeout_ms) !>
+                    if !arrived : return null
+                }
+                let value = this.read_value(0) !>
+                this.maybe_shrink_in()
+                let parsed = parse_invalidation(value)
+                if isset(parsed) : return parsed
+                this.enqueue_push(value)
+                continue
+            }
+            return inv
+        }
+    }
+
+    /// Lists currently active pub/sub channels matching `pattern` (`PUBSUB CHANNELS`).
+    + fn pubsub_channels(pattern: String ("")) Array[String] !Error {
+        if pattern.length > 0 : return (this.run(.{ "PUBSUB", "CHANNELS", pattern }) !>).to_strings()
+        return (this.run(.{ "PUBSUB", "CHANNELS" }) !>).to_strings()
+    }
+
+    /// Returns the number of subscribers for each channel (`PUBSUB NUMSUB`).
+    + fn pubsub_numsub(channels: Array[String]) Map[uint] !Error {
+        if channels.length == 0 : return .{}
+        let args = Array[String]{ "PUBSUB", "NUMSUB" }
+        args.append_many(channels)
+        return parse_numsub(this.run(args) !>)
+    }
+
+    /// Returns the number of unique active pattern subscriptions (`PUBSUB NUMPAT`).
+    + fn pubsub_numpat() uint !Error {
+        return (this.run(.{ "PUBSUB", "NUMPAT" }) !>).to_uint()
+    }
+
+    /// Lists active sharded pub/sub channels matching `pattern` (`PUBSUB SHARDCHANNELS`, Redis 7.0+).
+    + fn pubsub_shardchannels(pattern: String ("")) Array[String] !Error {
+        if pattern.length > 0 : return (this.run(.{ "PUBSUB", "SHARDCHANNELS", pattern }) !>).to_strings()
+        return (this.run(.{ "PUBSUB", "SHARDCHANNELS" }) !>).to_strings()
+    }
+
+    /// Returns the number of subscribers for each sharded channel (`PUBSUB SHARDNUMSUB`, Redis 7.0+).
+    + fn pubsub_shardnumsub(channels: Array[String]) Map[uint] !Error {
+        if channels.length == 0 : return .{}
+        let args = Array[String]{ "PUBSUB", "SHARDNUMSUB" }
+        args.append_many(channels)
+        return parse_numsub(this.run(args) !>)
     }
 
     // Waits for the first bytes of a reply. Returns false when the timeout passed.
@@ -135,6 +276,11 @@ extend Connection {
                 channel: (value.get(2) ! Value.null()).to_string()
                 data: (value.get(3) ! Value.null()).to_string()
             }
+        }
+        if kind == "invalidate" {
+            let inv = parse_invalidation(value)
+            if isset(inv) : this.invalidations.push_back(inv)
+            return null
         }
         let target = value.get(1) ! Value.null()
         if kind == "subscribe" {
@@ -208,4 +354,28 @@ extend Connection {
         }
         this.maybe_shrink_in()
     }
+}
+
+fn parse_invalidation(value: Value) ?Invalidation {
+    if !value.is_array() : return null
+    let kind = (value.get(0) ! Value.null()).to_string()
+    if kind != "invalidate" : return null
+    let payload = value.get(1) ! Value.null()
+    if payload.is_null() {
+        return Invalidation { flush_all: true }
+    }
+    return Invalidation { flush_all: false, keys: payload.to_strings() }
+}
+
+fn parse_numsub(reply: Value) Map[uint] {
+    let out: Map[uint] = .{}
+    let items = reply.to_array()
+    let i: uint = 0
+    while i + 1 < items.length {
+        let ch = (items.get(i) ! Value.null()).to_string()
+        let count = (items.get(i + 1) ! Value.null()).to_uint()
+        out.set(ch, count)
+        i += 2
+    }
+    return out
 }
