@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Commands, Pools &amp; Pipelining — valk-redis</title>
+  <meta name="description" content="Connecting with URLs and TLS/mTLS, typed commands and replies, connection pools, pipelining, transactions, Lua scripts, Redis Functions, and zero-copy streaming APIs in valk-redis." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">kv</span>
+          <span>valk-redis</span>
+          <span class="brand-ver">v0.7</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview</a>
+        <a href="commands.html" class="active">Commands &amp; Pools</a>
+        <a href="distributed.html">Pub/Sub &amp; Cluster</a>
+        <a href="https://github.com/0xlorenz/valk-redis/blob/main/docs/api.md" class="hide-xs" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-redis" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Overview</div>
+        <a href="index.html">Overview &amp; Install</a>
+        <a href="index.html#topologies">Deployment Topologies</a>
+        <a href="index.html#quickstart">Quick Start</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Commands &amp; Pools</div>
+        <a href="#connecting" class="active">Connecting, TLS &amp; Auth</a>
+        <a href="#commands">Commands &amp; Replies</a>
+        <a href="#pools">Connection Pools</a>
+        <a href="#pipelining">Pipelining &amp; Batching</a>
+        <a href="#transactions">Transactions &amp; Lua</a>
+        <a href="#performance">Zero-Copy &amp; Streaming</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Pub/Sub &amp; Cluster</div>
+        <a href="distributed.html#pubsub">Pub/Sub &amp; Tracking</a>
+        <a href="distributed.html#streams">Streams &amp; Groups</a>
+        <a href="distributed.html#scanning">Scanning Keyspace</a>
+        <a href="distributed.html#sentinel">Sentinel HA</a>
+        <a href="distributed.html#cluster">Redis Cluster</a>
+        <a href="distributed.html#errors">Errors &amp; Version Notes</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">API Reference</div>
+        <a href="https://github.com/0xlorenz/valk-redis/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-redis" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">CORE CLIENT WORKFLOWS</div>
+          <h1>Commands, Pools &amp; Pipelining</h1>
+          <p>
+            Establishing TCP, TLS/mTLS, and Unix socket connections; executing typed commands;
+            sizing pools with automatic dirty-connection eviction; batching pipelines; running atomic
+            transactions, Lua scripts, and Functions; and zero-copy/streaming I/O.
+          </p>
+        </div>
+
+        <!-- 1. CONNECTING -->
+        <section id="connecting" class="doc-section">
+          <div class="section-heading">
+            <h2>Connecting, URLs, Auth &amp; TLS</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-redis/blob/main/src/config.valk" target="_blank" rel="noopener">src/config.valk ↗</a>
+          </div>
+          <p>
+            Open a connection by host/port, URL (<code>redis://</code>, <code>rediss://</code>, <code>unix://</code>,
+            <code>redis+unix://</code>), Unix socket path, or a <code>redis.Config</code> struct.
+            Passing only a <code>password</code> authenticates a <code>requirepass</code> server; passing both
+            <code>username</code> and <code>password</code> logs in as a Redis ACL user. Set <code>protocol: 3</code>
+            to negotiate RESP3 via <code>HELLO</code>.
+          </p>
+          <p>
+            All URL schemes accept the same query parameters: <code>db</code>, <code>username</code>, <code>password</code>,
+            <code>protocol</code> (<code>2</code> or <code>3</code>), <code>client_name</code>, <code>read_timeout_ms</code>,
+            and <code>write_timeout_ms</code>. <code>Config</code> also enforces configurable RESP parser DoS limits:
+            <code>max_depth</code> (64), <code>max_bulk_size</code> (512 MB), <code>max_line_length</code> (64 KB),
+            <code>max_items</code> (1,048,576), and <code>max_pushes</code> (4096).
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>connect.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use redis
+
+// Direct TCP with ACL / requirepass &amp; RESP3
+// connect(host, port, password, db, username, timeout_ms, protocol)
+let con = redis.connect("127.0.0.1", 6379, "secret", 0, "app-user", 5000, 3) ! panic("%{E.message}")
+defer con.close()
+
+// URLs: rediss:// enables TLS; unix:// and redis+unix:// open Unix domain sockets
+let tls_con = redis.connect_url("rediss://default:secret@cache.example.com:6380/2?read_timeout_ms=3000") ! panic("%{E.message}")
+let unix_con = redis.connect_url("unix://:secret@/var/run/redis/redis.sock?db=2&amp;protocol=3") ! panic("%{E.message}")
+let sock_con = redis.connect_unix("/var/run/redis/redis.sock", "secret", 2) ! panic("%{E.message}")
+
+// Structured Config with custom CA, SNI, and mTLS (tls-auth-clients yes)
+let mtls = redis.connect_with(redis.Config {
+    host: "10.0.0.10"
+    port: 6404
+    password: "secret"
+    client_name: "api-worker"           // sent via CLIENT SETNAME on connect
+    read_timeout_ms: 5000               // 0 = wait forever (default after connect)
+    write_timeout_ms: 5000
+    tls: .{
+        ca_file: "/etc/redis/ca.crt"    // trust this CA instead of system bundle
+        host: "cache.internal"          // certificate hostname &amp; SNI
+        certificate_file: "/etc/redis/client.crt"
+        private_key_file: "/etc/redis/client.key"
+        key_password: ""                // for encrypted private keys
+        // verify: false                // disables certificate checks (dev only!)
+    }
+}) ! panic("%{E.message}")</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Timeouts &amp; blocking commands:</strong> After connecting, <code>read_timeout_ms</code> and
+            <code>write_timeout_ms</code> default to <code>0</code> (no timeout) so blocking calls like <code>blpop</code>
+            and <code>xreadgroup</code> can wait safely. Set timeouts on <code>Config</code> (or call
+            <code>con.set_timeouts(read_ms, write_ms)</code>) for non-blocking request connections.
+          </div>
+        </section>
+
+        <!-- 2. COMMANDS & REPLIES -->
+        <section id="commands" class="doc-section">
+          <div class="section-heading">
+            <h2>Commands, Replies &amp; Typed Decoding</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-redis/blob/main/src/commands.valk" target="_blank" rel="noopener">src/commands.valk ↗</a>
+          </div>
+          <p>
+            Typed command methods return native Valk types—<code>?String</code> when a key may be missing,
+            <code>int</code> or <code>uint</code> for counts, <code>bool</code> for flags, <code>Map[String]</code>
+            for hashes, and typed structs for scored members or stream entries—with identical behavior on RESP2 and RESP3.
+            Any command without a dedicated wrapper can be executed via <code>con.run()</code>, which returns a
+            <code>redis.Value</code> with typed conversion helpers.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>commands.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Strings, TTLs, and counters (numbers convert to text automatically)
+con.set("session:42", "active", 300) ! panic("%{E.message}")
+let state = con.get("session:42") ! panic("%{E.message}")   // ?String
+let visits = con.incr_by("page:views", 5) ! panic("%{E.message}")
+
+// Hashes
+con.hset_many("user:1", .{ "name" => "Ada", "role" => "admin" }) ! panic("%{E.message}")
+let user = con.hgetall("user:1") ! panic("%{E.message}")    // Map[String]
+
+// Lists &amp; Sorted Sets
+con.rpush("jobs", "send-mail") ! panic("%{E.message}")
+let job = con.blpop("jobs", 5) ! panic("%{E.message}")      // waits up to 5s
+con.zadd_many("board", .{ "ada" => 30, "bob" => 12, "cid" => 55 }) ! panic("%{E.message}")
+each con.zrange_with_scores("board", 0, 9, true) !? .{} as entry, place {
+    println("#" + (place + 1) + " " + entry.member + " (" + entry.score + ")")
+}
+
+// Raw commands &amp; Value decoding
+let reply = con.run(.{ "GET", "page:views" }) ! panic("%{E.message}")
+if !reply.is_null() {
+    let as_str = reply.to_string()
+    let as_num = reply.to_int()
+    // Also: reply.to_strings(), reply.to_string_map(), reply.to_json()
+}</code></pre>
+          </div>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Command Family</th>
+                  <th>Highlights</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Strings &amp; Keys</strong></td>
+                  <td><code>set</code>, <code>set_options</code>, <code>set_get</code>, <code>getdel</code>, <code>getex</code>, <code>mget</code>/<code>mset</code>/<code>msetnx</code>, <code>copy_key</code>, <code>touch</code>, <code>dump</code>, <code>restore</code>, <code>memory_usage</code></td>
+                </tr>
+                <tr>
+                  <td><strong>Hashes</strong></td>
+                  <td><code>hget</code>/<code>hset</code>/<code>hset_many</code>, <code>hgetall</code>, <code>hrandfield*</code>, <code>hexpire</code>/<code>hpexpire</code>/<code>httl</code>/<code>hpersist</code> (Redis 7.4+)</td>
+                </tr>
+                <tr>
+                  <td><strong>Lists &amp; Sets</strong></td>
+                  <td><code>lpush</code>/<code>rpush</code>, <code>blpop</code>/<code>brpop</code>, <code>lmove</code>/<code>blmove</code>, <code>lpos</code>, <code>sadd</code>, <code>sinter</code>/<code>sunion</code>/<code>sdiff</code>, <code>sintercard</code>, <code>smismember</code></td>
+                </tr>
+                <tr>
+                  <td><strong>Sorted Sets</strong></td>
+                  <td><code>zadd</code> (<code>nx</code>/<code>xx</code>/<code>gt</code>/<code>lt</code>/<code>ch</code>), <code>zrange*</code>, <code>bzpopmin</code>/<code>bzpopmax</code>, <code>zmscore</code>, <code>zunion*</code>/<code>zinter*</code>/<code>zdiff*</code></td>
+                </tr>
+                <tr>
+                  <td><strong>Specialized &amp; Admin</strong></td>
+                  <td>Streams (<code>x*</code>), Bitmaps (<code>setbit</code>/<code>bitcount</code>/<code>bitop</code>), HyperLogLog (<code>pf*</code>), Geo (<code>geoadd</code>/<code>geosearch*</code>), Server/Client/ACL helpers</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 3. CONNECTION POOLS -->
+        <section id="pools" class="doc-section">
+          <div class="section-heading">
+            <h2>Connection Pools &amp; Idle Eviction</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-redis/blob/main/src/pool.valk" target="_blank" rel="noopener">src/pool.valk ↗</a>
+          </div>
+          <p>
+            <code>redis.Pool</code> opens connections lazily up to <code>max_connections</code>, retains up to
+            <code>max_idle</code> idle connections (LIFO, handing out the freshest socket first), and yields the current
+            coroutine when all connections are checked out—waking immediately when another coroutine calls <code>put()</code>
+            or throwing <code>.timeout</code> after <code>wait_timeout_ms</code>.
+          </p>
+          <p>
+            Configure <code>max_idle_time_ms</code> and <code>max_lifetime_ms</code> to recycle aging sockets, enable
+            <code>check_on_get: true</code> to <code>PING</code> idle connections before handoff, and inspect runtime
+            counters via <code>pool.stats()</code> (<code>size</code>, <code>in_use</code>, <code>idle</code>,
+            <code>waiters</code>, <code>hits</code>, <code>misses</code>, <code>timeouts</code>, <code>created</code>,
+            and <code>closed_count</code>).
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>pool.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">global cache: redis.Pool (make_pool())
+
+fn make_pool() redis.Pool {
+    let cfg = redis.config_from_url("redis://127.0.0.1:6379/0?read_timeout_ms=3000") ! panic("%{E.message}")
+    let pool = redis.Pool.new(cfg, 32, 16)
+    pool.wait_timeout_ms = 2000
+    pool.max_idle_time_ms = 60000
+    pool.max_lifetime_ms = 300000
+    pool.check_on_get = true
+    return pool
+}
+
+// Explicit checkout with defer put
+fn handler(req: http.Request) http.Response {
+    let con = cache.get() ! return http.Response.text("cache down", 503)
+    defer cache.put(con)
+    return http.Response.text((con.get("page") !? null) ?? "")
+}
+
+// Or borrow &amp; return automatically (with_client is an alias for with)
+let flag = cache.with[?String](fn(con: redis.Connection) ?String !redis.Error {
+    return con.get("feature:flag") !>
+}) ! panic("%{E.message}")
+
+let s = cache.stats()
+println("in_use=%{s.in_use} idle=%{s.idle} hits=%{s.hits} misses=%{s.misses}")
+cache.close() // closes idle sockets and wakes waiting callers with .closed</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Automatic dirty-connection eviction:</strong> On <code>put()</code>, any connection that is closed,
+            <code>tainted</code> (after a timeout or protocol error), inside an open <code>MULTI</code>/<code>WATCH</code>,
+            holding unsent pipeline bytes or unread pushes/invalidations, still subscribed, with client-side tracking enabled,
+            or switched to another <code>db</code> is closed instead of returned to the idle list.
+            Keep blocking commands (<code>blpop</code>) and subscribed connections outside a pool so they don't starve other callers.
+          </div>
+        </section>
+
+        <!-- 4. PIPELINING -->
+        <section id="pipelining" class="doc-section">
+          <div class="section-heading">
+            <h2>Pipelining &amp; Batching</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-redis/blob/main/src/pipeline.valk" target="_blank" rel="noopener">src/pipeline.valk ↗</a>
+          </div>
+          <p>
+            Batch sequential commands into a single flush-and-read network round trip using <code>con.pipeline()</code>.
+            Fluent typed builders encode directly into the connection's output buffer with zero intermediate argument arrays.
+            For homogeneous batches, <code>exec_strings()</code>, <code>exec_ints()</code>, and <code>exec_discard()</code>
+            decode replies directly off the wire without allocating <code>Value</code> objects.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>pipeline.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Mixed commands returning Array[Value]
+let pipe = con.pipeline()
+pipe.set("user:1:name", "Ada").incr("user:1:logins").get("user:1:name")
+let replies = pipe.exec() ! panic("%{E.message}")
+
+// Direct-decoded reads &amp; integer counters (zero Value allocations)
+let names = con.pipeline().get("user:1:name").get("user:2:name").exec_strings() ! panic("%{E.message}")
+let counts = con.pipeline().incr("hits:a").incr("hits:b").exec_ints() ! panic("%{E.message}")
+
+// Write-only batch draining server replies with zero Value allocations
+con.pipeline().set("k1", "v1").set("k2", "v2").del("old").exec_discard() ! panic("%{E.message}")</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Per-command pipeline errors:</strong> In <code>pipe.exec()</code>, a command that fails becomes an
+            <code>.error</code> <code>Value</code> at its slot in the returned array rather than throwing, so one bad command
+            never hides the remaining replies.
+          </div>
+        </section>
+
+        <!-- 5. TRANSACTIONS, LUA & FUNCTIONS -->
+        <section id="transactions" class="doc-section">
+          <div class="section-heading">
+            <h2>Transactions, Lua Scripts &amp; Redis Functions</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-redis/blob/main/src/transaction.valk" target="_blank" rel="noopener">src/transaction.valk ↗</a>
+          </div>
+          <p>
+            Combine <code>watch</code>, <code>multi</code>, <code>queue</code> (or zero-copy <code>queue_bytes</code>),
+            and <code>exec</code> for optimistic-locking transactions; <code>exec()</code> returns <code>null</code>
+            when any watched key changed before commit. <code>con.transaction(fn)</code> guarantees <code>DISCARD</code>
+            if the callback throws, and <code>con.watch_transaction(keys, fn)</code> retries watch conflicts automatically.
+          </p>
+          <p>
+            For atomic server-side logic without client retries, wrap Lua in <code>redis.Script</code>—it computes the
+            SHA-1 locally, invokes <code>EVALSHA</code> (or <code>EVALSHA_RO</code> via <code>run_ro</code>), and falls back
+            to <code>EVAL</code> transparently on <code>NOSCRIPT</code>. Redis 7.0+ Functions are supported via
+            <code>function_load</code>, <code>function_list</code>, <code>function_delete</code>, <code>function_flush</code>,
+            <code>fcall</code>, and <code>fcall_ro</code>.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>transactions-and-scripts.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Auto-retrying optimistic lock helper (WATCH + MULTI/EXEC)
+let res = con.watch_transaction(.{ "balance" }, fn(c: redis.Connection) ?Array[redis.Value] !redis.Error {
+    let cur = (c.get("balance") !>) ?? "0"
+    if cur.to_int() < 10 : return .{}
+    return c.transaction(fn(tx: redis.Connection) !redis.Error {
+        tx.queue(.{ "DECRBY", "balance", 10 }) !>
+    }) !>
+}) ! panic("%{E.message}")
+
+// SHA-cached Lua script (use take_token.run_ro for read-only replicas)
+global take_token: redis.Script (redis.Script.new("
+    local left = tonumber(redis.call('GET', KEYS[1]) or ARGV[1])
+    if left <= 0 then return 0 end
+    redis.call('DECR', KEYS[1])
+    return left
+"))
+let left = take_token.run(con, .{ "tokens" }, .{ "10" }) ! panic("%{E.message}")
+
+// Redis 7.0+ Functions
+con.function_load("#!lua name=mylib\nredis.register_function('hello', function(k, a) return 'hi ' .. a[1] end)", true) ! panic("%{E.message}")
+let msg = con.fcall("hello", .{}, .{ "Ada" }) ! panic("%{E.message}")</code></pre>
+          </div>
+        </section>
+
+        <!-- 6. ZERO-COPY & STREAMING -->
+        <section id="performance" class="doc-section">
+          <div class="section-heading">
+            <h2>Zero-Copy &amp; Streaming APIs</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-redis/blob/main/src/perf.valk" target="_blank" rel="noopener">src/perf.valk ↗</a>
+          </div>
+          <p>
+            Hot-path typed commands on <code>Connection</code> (<code>get</code>, <code>set</code>, <code>mget</code>,
+            <code>hgetall</code>, <code>lrange</code>, <code>smembers</code>, <code>zrange</code>, integer counters)
+            decode RESP directly without intermediate <code>Value</code> trees. When you need zero heap copies,
+            reusable/stack buffers, or constant-memory multi-MB transfers, drop down to the byte-slice and streaming APIs:
+          </p>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Task</th>
+                  <th>Ergonomic API</th>
+                  <th>Zero-Copy / Streaming API</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>String writes &amp; reads</td>
+                  <td><code>set(k, v, ttl)</code>, <code>get(k)</code></td>
+                  <td><code>set_bytes(k, slice, ttl)</code>, <code>get_bytes(k)</code></td>
+                </tr>
+                <tr>
+                  <td>Reusable / stack reads</td>
+                  <td><code>get(k)</code>, <code>hget(k, f)</code></td>
+                  <td><code>get_into(k, buf)</code>, <code>hget_into(k, f, buf)</code>, <code>get_in(k, stack_buf)</code></td>
+                </tr>
+                <tr>
+                  <td>Multi-MB blobs</td>
+                  <td><code>set(k, blob)</code>, <code>get(k)</code></td>
+                  <td><code>set_stream(k, reader, len, ttl)</code>, <code>get_stream(k, writer)</code></td>
+                </tr>
+                <tr>
+                  <td>Raw commands &amp; tx queues</td>
+                  <td><code>run(args)</code>, <code>queue(args)</code></td>
+                  <td><code>run_bytes(slices)</code>, <code>queue_bytes(slices)</code></td>
+                </tr>
+                <tr>
+                  <td>Pipelined batches</td>
+                  <td><code>pipe.exec()</code></td>
+                  <td><code>pipe.exec_strings()</code>, <code>pipe.exec_ints()</code>, <code>pipe.exec_discard()</code></td>
+                </tr>
+                <tr>
+                  <td>Cluster hash slots</td>
+                  <td><code>redis.key_slot(key)</code></td>
+                  <td><code>redis.key_slot_bytes(slice)</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>zero-copy-streaming.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Zero-copy byte-slice arguments (no Array[String] or String copies)
+con.set_bytes("blob:1", payload_bytes, 60) ! panic("%{E.message}")
+let raw = con.get_bytes("blob:1") ! panic("%{E.message}")            // ?ByteBuffer
+con.hset_bytes("hash:1", "field", payload_bytes) ! panic("%{E.message}")
+con.run_bytes(.{ "SET", "k", "v" }) ! panic("%{E.message}")
+
+// Reusable ByteBuffer &amp; fixed stack-buffer reads
+let buf = ByteBuffer.new(4096)
+if con.get_into("blob:1", buf) ! panic("%{E.message}") { /* reuse buf */ }
+if con.hget_into("hash:1", "field", buf) ! panic("%{E.message}") { /* reuse buf */ }
+let stack_buf = [u8]{ 0 x 256 }
+let len = con.get_in("small:key", stack_buf) ! panic("%{E.message}") // ?uint
+
+// O(64 KB) constant-memory streaming for multi-MB blobs via io.Reader / io.Writer
+con.set_stream("video:1", file_reader, total_bytes, 3600) ! panic("%{E.message}")
+let written = con.get_stream("video:1", file_writer) ! panic("%{E.message}")</code></pre>
+          </div>
+
+          <div class="page-pager">
+            <a href="index.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Overview &amp; Quick Start</span>
+            </a>
+            <a href="distributed.html" class="pager-link next">
+              <span class="pager-dir">Next &rarr;</span>
+              <span class="pager-title">Pub/Sub, Streams, Sentinel &amp; Cluster</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

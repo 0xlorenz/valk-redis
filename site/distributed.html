@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pub/Sub, Streams, Sentinel &amp; Cluster — valk-redis</title>
+  <meta name="description" content="Pub/Sub and RESP3 client-side tracking, Streams and consumer groups, SCAN iterators, Sentinel high availability, Redis Cluster routing, errors, and version compatibility in valk-redis." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">kv</span>
+          <span>valk-redis</span>
+          <span class="brand-ver">v0.7</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview</a>
+        <a href="commands.html">Commands &amp; Pools</a>
+        <a href="distributed.html" class="active">Pub/Sub &amp; Cluster</a>
+        <a href="https://github.com/0xlorenz/valk-redis/blob/main/docs/api.md" class="hide-xs" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-redis" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Overview</div>
+        <a href="index.html">Overview &amp; Install</a>
+        <a href="index.html#topologies">Deployment Topologies</a>
+        <a href="index.html#quickstart">Quick Start</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Commands &amp; Pools</div>
+        <a href="commands.html#connecting">Connecting, TLS &amp; Auth</a>
+        <a href="commands.html#commands">Commands &amp; Replies</a>
+        <a href="commands.html#pools">Connection Pools</a>
+        <a href="commands.html#pipelining">Pipelining &amp; Batching</a>
+        <a href="commands.html#transactions">Transactions &amp; Lua</a>
+        <a href="commands.html#performance">Zero-Copy &amp; Streaming</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Pub/Sub &amp; Cluster</div>
+        <a href="#pubsub" class="active">Pub/Sub &amp; Tracking</a>
+        <a href="#streams">Streams &amp; Groups</a>
+        <a href="#scanning">Scanning Keyspace</a>
+        <a href="#sentinel">Sentinel HA</a>
+        <a href="#cluster">Redis Cluster</a>
+        <a href="#errors">Errors &amp; Version Notes</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">API Reference</div>
+        <a href="https://github.com/0xlorenz/valk-redis/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-redis" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">MESSAGING &amp; DISTRIBUTED TOPOLOGIES</div>
+          <h1>Pub/Sub, Streams, Sentinel &amp; Cluster</h1>
+          <p>
+            Real-time messaging and RESP3 client-side caching, durable Stream consumer groups,
+            incremental <code>SCAN</code> iterators, automatic Sentinel failover, 16,384-slot Cluster routing,
+            and error/version reference.
+          </p>
+        </div>
+
+        <!-- 1. PUB/SUB & CLIENT-SIDE TRACKING -->
+        <section id="pubsub" class="doc-section">
+          <div class="section-heading">
+            <h2>Pub/Sub &amp; RESP3 Client-Side Tracking</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-redis/blob/main/src/pubsub.valk" target="_blank" rel="noopener">src/pubsub.valk ↗</a>
+          </div>
+          <p>
+            For fire-and-forget messaging, open a dedicated connection and subscribe with <code>subscribe</code>,
+            pattern <code>psubscribe</code> (where messages carry the matched <code>pattern</code>), or Redis 7.0+
+            sharded pub/sub (<code>ssubscribe</code>, <code>sunsubscribe</code>, <code>spublish</code>, <code>smessage</code>),
+            polling incoming frames with <code>next_message(timeout_ms)</code>. Introspection helpers include
+            <code>pubsub_channels</code>, <code>pubsub_numsub</code>, <code>pubsub_numpat</code>,
+            <code>pubsub_shardchannels</code>, and <code>pubsub_shardnumsub</code>.
+          </p>
+          <p>
+            On RESP3 connections, enable server-assisted client-side caching with <code>client_tracking_on()</code>
+            and consume invalidation push frames via <code>poll_invalidations()</code>, <code>next_invalidation()</code>,
+            or <code>next_push()</code>.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>pubsub-and-tracking.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Dedicated subscriber for channels, patterns, and Redis 7.0+ sharded channels
+let listener = redis.connect("127.0.0.1", 6379) ! panic("%{E.message}")
+defer listener.close()
+
+listener.subscribe(.{ "news" }) ! panic("%{E.message}")
+listener.psubscribe(.{ "jobs.*" }) ! panic("%{E.message}")
+listener.ssubscribe(.{ "shard:orders" }) ! panic("%{E.message}")
+
+while true {
+    let msg = listener.next_message(1000) ! break
+    if !isset(msg) : continue   // nothing within 1s
+    println(msg.channel + ": " + msg.data)
+}
+
+// RESP3 server-assisted client-side caching
+let c3 = redis.connect("127.0.0.1", 6379, "", 0, "", 5000, 3) ! panic("%{E.message}")
+defer c3.close()
+c3.client_tracking_on() ! panic("%{E.message}")
+let theme = c3.get("config:theme") ! panic("%{E.message}")
+let invalidated_keys = c3.poll_invalidations()</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>RESP2 vs RESP3 subscribed mode:</strong> On RESP2, a subscribed connection may only issue subscribe,
+            unsubscribe, and <code>ping()</code> commands until all subscriptions end. RESP3 carries pub/sub frames as
+            out-of-band pushes and lifts that restriction.
+          </div>
+        </section>
+
+        <!-- 2. STREAMS & CONSUMER GROUPS -->
+        <section id="streams" class="doc-section">
+          <div class="section-heading">
+            <h2>Streams &amp; Consumer Groups</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-redis/blob/main/src/stream.valk" target="_blank" rel="noopener">src/stream.valk ↗</a>
+          </div>
+          <p>
+            When events must be durable and load-balanced across workers, append entries with <code>xadd</code>
+            (optionally capped with approximate <code>maxlen</code>, <code>xtrim</code>, or <code>xtrim_minid</code>),
+            tail logs with <code>xread</code>, or coordinate worker groups with <code>xgroup_create</code>,
+            <code>xreadgroup</code>, and <code>xack</code>. Inspect unacknowledged work with <code>xpending</code> /
+            <code>xpending_range</code> and reassign stalled entries from crashed workers via <code>xclaim</code> or
+            <code>xautoclaim</code> (Redis 6.2+).
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>streams.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Append an event with approximate maxlen cap
+con.xadd("jobs", .{ "type" => "email", "user" => "ada" }, "*", 10000) ! panic("%{E.message}")
+
+// Create a consumer group and block up to 5s for new entries (">")
+con.xgroup_create("jobs", "workers", "0") ! panic("%{E.message}")
+let results = con.xreadgroup("workers", "worker-1", .{ "jobs" => ">" }, 10, 5000) ! panic("%{E.message}")
+each results as result {
+    each result.entries as entry {
+        handle(entry.fields)
+        con.xack("jobs", "workers", .{ entry.id }) ! panic("%{E.message}")
+    }
+}
+
+// Inspect pending work and reclaim entries idle &gt; 60s (Redis 6.2+)
+let summary = con.xpending("jobs", "workers") ! panic("%{E.message}")
+let stuck = con.xpending_range("jobs", "workers", "-", "+", 10) ! panic("%{E.message}")
+let reclaimed = con.xautoclaim("jobs", "workers", "worker-2", 60000) ! panic("%{E.message}")</code></pre>
+          </div>
+        </section>
+
+        <!-- 3. SCAN ITERATORS -->
+        <section id="scanning" class="doc-section">
+          <div class="section-heading">
+            <h2>Key, Hash, Set &amp; Sorted Set Scanning</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-redis/blob/main/src/scan.valk" target="_blank" rel="noopener">src/scan.valk ↗</a>
+          </div>
+          <p>
+            <code>KEYS</code> scans the entire keyspace in one blocking call and should be avoided in production.
+            Use incremental cursor iterators instead: <code>scan_iter</code> for keys, <code>hscan_iter</code> for hash
+            fields, <code>sscan_iter</code> for set members, and <code>zscan_iter</code> for sorted-set members with scores
+            (or fetch single pages directly via <code>scan</code>, <code>hscan</code>, <code>sscan</code>, and <code>zscan</code>).
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>scan.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Walk matching keys without blocking Redis
+let keys = con.scan_iter("session:*", 200)
+while true {
+    let key = keys.next() ! panic("%{E.message}")
+    if !isset(key) : break
+    con.del(key) ! panic("%{E.message}")
+}
+
+// Walk fields of a large hash incrementally
+let fields = con.hscan_iter("user:1:prefs", "ui.*")
+while true {
+    let item = fields.next() ! panic("%{E.message}")
+    if !isset(item) : break
+    println(item.field + "=" + item.value)
+}</code></pre>
+          </div>
+        </section>
+
+        <!-- 4. SENTINEL HA -->
+        <section id="sentinel" class="doc-section">
+          <div class="section-heading">
+            <h2>Sentinel High Availability</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-redis/blob/main/src/sentinel.valk" target="_blank" rel="noopener">src/sentinel.valk ↗</a>
+          </div>
+          <p>
+            For primary/replica deployments managed by <strong>Redis Sentinel</strong>, use <code>connect_sentinel</code>
+            or <code>Pool.from_sentinel</code>. Sentinels are queried in order (skipping unreachable nodes or sentinels that
+            do not know <code>master_name</code>), and the resolved primary is verified with <code>ROLE</code>
+            (set <code>check_role: false</code> to skip) so a stale sentinel cannot route writes to a replica.
+          </p>
+          <p>
+            During failover, <code>Pool.from_sentinel</code> automatically closes both the failing connection and all
+            idle connections whenever a socket drops or returns <code>READONLY</code>, so the next <code>get()</code>
+            rediscovers and connects to the newly promoted primary. Use <code>sentinel_replicas</code> to list read-only
+            replica addresses (<code>"host:port"</code>) for read scaling.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>sentinel.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Failover-aware pool backed by Redis Sentinel
+global cache: redis.Pool (redis.Pool.from_sentinel(redis.SentinelConfig {
+    sentinels: .{ "10.0.0.1:26379", "10.0.0.2:26379", "10.0.0.3:26379" }
+    master_name: "cache"
+    password: "secret"
+    // sentinel_password / sentinel_username / sentinel_tls also supported
+}, 16))
+
+// Discover read-only replica endpoints ("host:port")
+let replicas = redis.sentinel_replicas(redis.SentinelConfig {
+    sentinels: .{ "10.0.0.1:26379", "10.0.0.2:26379" }
+    master_name: "cache"
+}) ! panic("%{E.message}")</code></pre>
+          </div>
+        </section>
+
+        <!-- 5. REDIS CLUSTER -->
+        <section id="cluster" class="doc-section">
+          <div class="section-heading">
+            <h2>Redis Cluster</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-redis/blob/main/src/cluster.valk" target="_blank" rel="noopener">src/cluster.valk ↗</a>
+          </div>
+          <p>
+            <code>redis.connect_cluster</code> discovers the 16,384-slot map, maintains a connection pool per node,
+            routes single-key and same-slot multi-key commands automatically, follows <code>MOVED</code> and
+            <code>ASK</code> redirects, and retries dropped connections, <code>TRYAGAIN</code>, or <code>CLUSTERDOWN</code>
+            up to <code>max_retries</code> times with exponential backoff. Set <code>read_from_replicas: true</code> to send
+            read-only commands to replicas (issuing <code>READONLY</code> automatically).
+          </p>
+          <p>
+            Multi-key commands require all keys to share a hash slot using <code>{hash_tag}</code> notation
+            (<code>Cluster</code> validates slots before sending and throws <code>.cluster</code> with
+            <code>CROSSSLOT</code> on mismatch). For arbitrary keys across slots, use <code>cluster.pipeline()</code>
+            or the batch helpers <code>mget_batch</code>, <code>mset_batch</code>, <code>del_batch</code>, and
+            <code>unlink_batch</code>, which group commands per node and preserve reply order.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>cluster.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let cluster = redis.connect_cluster(redis.ClusterConfig {
+    nodes: .{ "10.0.0.1:6379", "10.0.0.2:6379" }
+    password: "secret"
+    read_from_replicas: true
+    tls: .{}
+}) ! panic("%{E.message}")
+defer cluster.close()
+
+// Hash tags ({...}) co-locate multi-key operations on one slot
+cluster.mset(.{ "{user:1}:name" => "Ada", "{user:1}:role" => "admin" }) ! panic("%{E.message}")
+
+// Cross-slot batching &amp; pipelines (grouped per node, returned in order)
+cluster.mset_batch(.{ "user:1" => "Ada", "user:2" => "Grace" }) ! panic("%{E.message}")
+let vals = cluster.mget_batch(.{ "user:1", "user:2" }) ! panic("%{E.message}")
+let removed = cluster.del_batch(.{ "user:1", "user:2" }) ! panic("%{E.message}")
+
+let pipe = cluster.pipeline()
+pipe.set("a", "1").set("b", "2").get("a")
+let replies = pipe.exec() ! panic("%{E.message}")
+
+// Pin one primary connection for MULTI/EXEC or blocking commands
+let con = cluster.connection_for("{user:1}") ! panic("%{E.message}")
+defer cluster.put(con)
+con.multi() ! panic("%{E.message}")
+con.queue(.{ "INCR", "{user:1}:visits" }) ! panic("%{E.message}")
+con.exec() ! panic("%{E.message}")
+
+// Cluster-wide operations across every primary
+let total_keys = cluster.dbsize() ! panic("%{E.message}")
+let pongs = cluster.run_on_primaries(.{ "PING" }) ! panic("%{E.message}")
+// Also: keys, scan_iter, flushdb, script_load, function_load</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Cluster limitations:</strong> A standalone <code>Connection</code> does not follow cluster redirects
+            (always use <code>connect_cluster</code>). Transactions (<code>MULTI</code>/<code>WATCH</code>), blocking commands,
+            and subscriptions must target a single node via <code>cluster.connection_for(key)</code>—transactions cannot span slots.
+            <code>SELECT</code> is unsupported in Redis Cluster, unknown module commands route by their first argument,
+            and like <code>Pool</code>, a <code>Cluster</code> belongs to one thread (shared safely across its coroutines).
+          </div>
+        </section>
+
+        <!-- 6. ERRORS & VERSION NOTES -->
+        <section id="errors" class="doc-section">
+          <div class="section-heading">
+            <h2>Errors &amp; Redis 6.2 / 7.0 / 7.4 Version Notes</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-redis/blob/main/src/error.valk" target="_blank" rel="noopener">src/error.valk ↗</a>
+          </div>
+          <p>
+            Every operation throws <code>redis.Error</code>. Inspect <code>E.message</code> for diagnostics, and
+            <code>E.error_code</code> on <code>.auth</code>, <code>.server</code>, and <code>.cluster</code> errors
+            (for example <code>WRONGTYPE</code>, <code>NOSCRIPT</code>, or <code>CROSSSLOT</code>):
+          </p>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Variant</th>
+                  <th>When thrown</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>.connect</code></td>
+                  <td>TCP or Unix socket connection failed, or socket read/write failed.</td>
+                </tr>
+                <tr>
+                  <td><code>.tls</code></td>
+                  <td>TLS handshake failed, or certificates/keys could not be loaded.</td>
+                </tr>
+                <tr>
+                  <td><code>.auth</code></td>
+                  <td>Credentials were rejected, or authentication was required and omitted.</td>
+                </tr>
+                <tr>
+                  <td><code>.server</code></td>
+                  <td>Redis returned an error reply; <code>E.error_code</code> holds its first word (e.g. <code>WRONGTYPE</code>, <code>NOSCRIPT</code>).</td>
+                </tr>
+                <tr>
+                  <td><code>.cluster</code></td>
+                  <td>Keys span multiple slots (<code>CROSSSLOT</code>), redirect/retry limit was exhausted, or a standalone <code>Connection</code> hit a cluster redirect.</td>
+                </tr>
+                <tr>
+                  <td><code>.protocol</code></td>
+                  <td>Unexpected RESP bytes received, or a configured parser DoS limit was exceeded.</td>
+                </tr>
+                <tr>
+                  <td><code>.timeout</code></td>
+                  <td>Socket read/write timed out, or <code>pool.get()</code> exceeded <code>wait_timeout_ms</code>.</td>
+                </tr>
+                <tr>
+                  <td><code>.type</code></td>
+                  <td>Reply shape did not match the typed helper, or a value exceeded a fixed <code>get_in</code> stack buffer.</td>
+                </tr>
+                <tr>
+                  <td><code>.closed</code></td>
+                  <td>The connection or pool has already been closed.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p><strong>Server version notes:</strong> Core commands work on every Redis and Valkey release. Newer commands require:</p>
+          <ul class="simple-list">
+            <li><strong>Redis 6.2+:</strong> <code>copy_key</code>, <code>getdel</code>, <code>getex</code>, <code>set_get</code>, <code>set_options</code> (<code>EXAT</code>/<code>PXAT</code>/<code>GET</code>), <code>hrandfield*</code>, <code>lmove</code>, <code>blmove</code>, <code>lpop_many</code>, <code>rpop_many</code>, <code>smismember</code>, <code>zmscore</code>, <code>zadd(..., gt/lt)</code>, <code>zrange(..., reverse: true)</code>, <code>zrangestore</code>, <code>zrandmember*</code>, <code>zunion</code>, <code>zinter</code>, <code>zdiff*</code>, <code>geosearch</code>, <code>geosearchstore</code>, <code>xadd(..., nomkstream: true)</code>, <code>xgroup_createconsumer</code>, <code>xautoclaim</code>, <code>xtrim_minid</code>, and <code>xpending_range</code> with <code>min_idle_ms</code>.</li>
+            <li><strong>Redis 7.0+:</strong> <code>expire</code>/<code>pexpire</code>/<code>expire_at</code>/<code>pexpire_at</code> <code>nx</code>/<code>xx</code>/<code>gt</code>/<code>lt</code> flags, <code>expire_time</code>, <code>pexpire_time</code>, <code>sintercard</code>, <code>bitcount</code>/<code>bitpos</code> <code>by_bit</code>, <code>eval_ro</code>, <code>evalsha_ro</code>, Redis Functions (<code>function_*</code>, <code>fcall</code>, <code>fcall_ro</code>), and sharded pub/sub (<code>spublish</code>, <code>ssubscribe</code>, <code>sunsubscribe</code>, <code>pubsub_shard*</code>).</li>
+            <li><strong>Redis 7.4+:</strong> Hash field expiration (<code>hexpire</code>, <code>hpexpire</code>, <code>hexpire_at</code>, <code>hpexpire_at</code>, <code>httl</code>, <code>hpttl</code>, <code>hpersist</code>).</li>
+          </ul>
+
+          <div class="page-pager">
+            <a href="commands.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Commands, Pools &amp; Pipelining</span>
+            </a>
+            <a href="https://github.com/0xlorenz/valk-redis/blob/main/docs/api.md" class="pager-link next" target="_blank" rel="noopener">
+              <span class="pager-dir">Reference ↗</span>
+              <span class="pager-title">Full API Reference</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

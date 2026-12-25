@@ -1,12 +1,12 @@
 # valk-redis
 
-Pure-Valk Redis client — RESP2/RESP3, connection pools, pipelining, Pub/Sub, Streams, Sentinel, and Cluster with zero external dependencies.
+Pure-Valk RESP2/RESP3 client for Redis and Valkey with zero C dependencies — supporting standalone connections, coroutine-aware pools, Sentinel failover, and 16,384-slot Cluster routing over TCP, TLS/mTLS, and Unix sockets.
 
-**[Documentation](https://0xlorenz.github.io/valk-redis/) · [Step-by-Step Guide](https://0xlorenz.github.io/valk-redis/tutorial.html) · [Recipes & Reference](https://0xlorenz.github.io/valk-redis/gallery.html) · [API Reference](docs/api.md)**
+**[Documentation](https://0xlorenz.github.io/valk-redis/) · [Commands & Pools](https://0xlorenz.github.io/valk-redis/commands.html) · [Pub/Sub & Cluster](https://0xlorenz.github.io/valk-redis/distributed.html) · [API Reference](docs/api.md)**
 
 ## Install
 
-Requires Valk 0.12.0 or newer. Works with Redis and Valkey over RESP2 or RESP3, with or without TLS.
+Requires Valk 0.12.0 or newer. Works with Redis and Valkey over RESP2 or RESP3, with no external libraries to link.
 
 ```sh
 vman install github.com/0xlorenz/valk-redis
@@ -18,64 +18,48 @@ vman install github.com/0xlorenz/valk-redis
 use redis
 
 fn main() {
-    let con = redis.connect("127.0.0.1", 6379) ! panic("Failed to connect: %{E.message}")
+    let con = redis.connect("127.0.0.1", 6379) ! panic("Connect failed: %{E.message}")
     defer con.close()
 
-    // Strings and counters
-    con.set("greeting", "hello", 60) ! panic("%{E.message}")     // 60-second TTL
-    let greeting = con.get("greeting") ! panic("%{E.message}")   // null when missing
+    // Strings with TTL, counters, and hashes
+    con.set("session:42", "active", 60) ! panic("%{E.message}")
+    let state = con.get("session:42") ! panic("%{E.message}")     // ?String (null if missing)
+    con.expire("session:42", 300) ! panic("%{E.message}")
     let visits = con.incr("visits") ! panic("%{E.message}")
 
-    // Hashes, lists, and sorted sets
     con.hset_many("user:1", .{ "name" => "Ada", "role" => "admin" }) ! panic("%{E.message}")
-    let user = con.hgetall("user:1") ! panic("%{E.message}")     // Map[String]
-    con.rpush("jobs", "send-mail") ! panic("%{E.message}")
-    let job = con.blpop("jobs", 5) ! panic("%{E.message}")       // waits up to 5 seconds
-    con.zadd("board", 30, "ada") ! panic("%{E.message}")
-    let top = con.zrange_with_scores("board", 0, 9, true) ! panic("%{E.message}")
+    let user = con.hgetall("user:1") ! panic("%{E.message}")      // Map[String]
 
-    // Anything without a dedicated helper
-    con.run(.{ "SET", "visits", 1, "EX", 60 }) ! panic("%{E.message}")
-    let ttl = con.run(.{ "TTL", "visits" }) ! panic("%{E.message}")
-    println(ttl.to_int())
+    // Fallback for any command without a typed helper
+    let ttl = con.run(.{ "TTL", "session:42" }) ! panic("%{E.message}")
+    println("state=%{state ?? "missing"} visits=%{visits} ttl=%{ttl.to_int()}")
 }
 ```
 
-Ready to go deeper with pools, pipelines, Streams, Sentinel, or Cluster? Follow the **[Step-by-Step Guide](https://0xlorenz.github.io/valk-redis/tutorial.html)**.
-
-## Highlights
-
-- **RESP2 & RESP3 with TLS and Unix sockets** — Pure Valk over `valk.net` with URLs (`redis://`, `rediss://`, `unix://`, `redis+unix://`), ACL auth, TLS/mTLS, and configurable RESP parser DoS limits.
-- **Complete typed command coverage** — Ergonomic methods for Strings, Keys, Hashes, Lists, Sets, Sorted Sets, Streams, Bitmaps, HyperLogLog, Geospatial, and Server/ACL helpers, plus `run()` for any command.
-- **Connection pools & pipelining** — Per-thread coroutine-aware `Pool` with health checks, stats, and automatic dirty-connection eviction, plus single-round-trip pipelines with direct-decoded `exec_strings()`, `exec_ints()`, and `exec_discard()`.
-- **Transactions, Lua scripts & Functions** — `WATCH`/`MULTI`/`EXEC` with `transaction()` and auto-retrying `watch_transaction()`, SHA-cached `Script`, and Redis 7.0+ Functions (`function_load`, `fcall`).
-- **Pub/Sub, client-side caching & Streams** — Standard, pattern, and sharded Pub/Sub (`ssubscribe`/`spublish`), RESP3 tracking invalidations, and full consumer groups (`xreadgroup`, `xpending`, `xautoclaim`).
-- **Sentinel & Cluster built in** — Automatic primary discovery and failover via `connect_sentinel` / `Pool.from_sentinel`, and slot-aware `Cluster` routing with `MOVED`/`ASK` redirects, pipelines, and cross-slot batching.
-
-<details>
-<summary><strong>High-performance &amp; streaming APIs</strong></summary>
-
-Hot-path typed commands decode RESP directly without intermediate `Value` trees. For zero-copy byte slices, reusable/stack buffers, and O(64 KB) streaming I/O:
-
-| Task | Ergonomic API | Zero-Copy / Streaming API |
-| :--- | :--- | :--- |
-| String writes &amp; reads | `con.set(k, v, ttl)`, `con.get(k)` | `con.set_bytes(k, slice, ttl)`, `con.get_bytes(k)` |
-| Reusable / stack reads | `con.get(k)`, `con.hget(k, f)` | `con.get_into(k, buf)`, `con.hget_into(k, f, buf)`, `con.get_in(k, stack_buf)` |
-| Multi-MB blobs | `con.set(k, blob)`, `con.get(k)` | `con.set_stream(k, reader, len, ttl)`, `con.get_stream(k, writer)` |
-| Raw commands &amp; queues | `con.run(args)`, `con.queue(args)` | `con.run_bytes(slices)`, `con.queue_bytes(slices)` |
-| Pipelined batches | `pipe.exec()` | `pipe.exec_strings()`, `pipe.exec_ints()`, `pipe.exec_discard()` |
-| Cluster hash slots | `redis.key_slot(key)` | `redis.key_slot_bytes(slice)` |
+In concurrent services, borrow from a per-thread `Pool` and batch commands over a single round trip with a pipeline:
 
 ```rust
-let buf = ByteBuffer.new(4096)
-if con.get_into("blob:1", buf) ! panic("%{E.message}") { /* reuse buf */ }
+global cache: redis.Pool (redis.Pool.new(redis.Config { host: "127.0.0.1" }, 16))
 
-// O(64 KB) constant-memory streaming via io.Reader / io.Writer
-con.set_stream("video:1", file_reader, total_bytes, 3600) ! panic("%{E.message}")
-let written = con.get_stream("video:1", file_writer) ! panic("%{E.message}")
+let counts = cache.with[Array[int]](fn(con: redis.Connection) Array[int] !redis.Error {
+    return con.pipeline().incr("hits:home").incr("hits:api").exec_ints() !>
+}) ! panic("%{E.message}")
 ```
 
-</details>
+## Topologies & Features
+
+| Area | Entry Point / APIs | Notes |
+| :--- | :--- | :--- |
+| **Standalone & TLS** | `connect`, `connect_url`, `connect_unix`, `connect_with` | `redis://`, `rediss://`, `unix://`, `redis+unix://`; ACL auth, TLS/mTLS, RESP2 & RESP3, DoS parser limits ([docs](https://0xlorenz.github.io/valk-redis/commands.html#connecting)) |
+| **Connection Pools** | `Pool.new`, `pool.get` / `put`, `pool.with`, `pool.stats` | Per-thread coroutine-aware pool, idle/lifetime eviction, automatic dirty-connection cleanup ([docs](https://0xlorenz.github.io/valk-redis/commands.html#pools)) |
+| **Pipelining, Tx & Lua** | `con.pipeline()`, `watch_transaction`, `Script`, `fcall` | Direct-decoded `exec_strings`/`exec_ints`/`exec_discard`, auto-retrying `WATCH`/`MULTI`/`EXEC`, SHA-cached Lua, Redis 7.0+ Functions ([docs](https://0xlorenz.github.io/valk-redis/commands.html#pipelining)) |
+| **Zero-Copy & Streaming** | `set_bytes`, `get_into`, `get_in`, `set_stream`, `get_stream` | Byte-slice args, reusable/stack buffers, and O(64 KB) constant-memory streaming for multi-MB blobs ([docs](https://0xlorenz.github.io/valk-redis/commands.html#performance)) |
+| **Pub/Sub & Tracking** | `subscribe`, `psubscribe`, `ssubscribe`, `client_tracking_on` | Standard, pattern, and Redis 7.0+ sharded Pub/Sub plus RESP3 client-side caching invalidations ([docs](https://0xlorenz.github.io/valk-redis/distributed.html#pubsub)) |
+| **Streams & Scanning** | `xadd`, `xreadgroup`, `xack`, `xautoclaim`, `scan_iter` | Consumer groups, pending inspection/reclaiming, and incremental `SCAN`/`HSCAN`/`SSCAN`/`ZSCAN` iterators ([docs](https://0xlorenz.github.io/valk-redis/distributed.html#streams)) |
+| **Sentinel HA** | `connect_sentinel`, `Pool.from_sentinel`, `sentinel_replicas` | Primary discovery verified with `ROLE`, automatic stale-connection eviction on failover ([docs](https://0xlorenz.github.io/valk-redis/distributed.html#sentinel)) |
+| **Redis Cluster** | `connect_cluster`, `mget_batch`, `cluster.pipeline()` | 16,384-slot routing, `MOVED`/`ASK` redirects, `{hash_tag}` validation, replica reads, cross-slot batching ([docs](https://0xlorenz.github.io/valk-redis/distributed.html#cluster)) |
+
+Full typed command suites cover Strings, Keys, Hashes (including Redis 7.4+ `HEXPIRE`), Lists, Sets, Sorted Sets, Streams, Bitmaps, HyperLogLog, Geospatial, and Server/ACL helpers — see the **[API Reference](docs/api.md)**.
 
 ## Development
 
