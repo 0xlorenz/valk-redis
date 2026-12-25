@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-redis
 
 ## Quick start
 
-```rust
+```v
 use redis
 
 fn main() {
@@ -38,7 +38,7 @@ fn main() {
 
 In concurrent services, borrow from a per-thread `Pool` and batch commands over a single round trip with a pipeline:
 
-```rust
+```v
 global cache: redis.Pool (redis.Pool.new(redis.Config { host: "127.0.0.1" }, 16))
 
 let counts = cache.with[Array[int]](fn(con: redis.Connection) Array[int] !redis.Error {
