@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>valk-redis — Documentation &amp; Guides</title>
+  <meta name="description" content="Pure-Valk Redis client documentation — RESP2/RESP3, TLS, connection pools, pipelining, Pub/Sub, Streams, Sentinel, and Cluster." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">kv</span>
+          <span>valk-redis</span>
+          <span class="brand-ver">v0.7</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html" class="active">Overview</a>
+        <a href="tutorial.html">Guide</a>
+        <a href="gallery.html">Recipes</a>
+        <a href="https://github.com/0xlorenz/valk-redis" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a href="index.html" class="active">Overview &amp; Install</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Step-by-Step Guide</div>
+        <a href="tutorial.html#setup"><span class="step-n">0</span> Setup &amp; Connecting</a>
+        <a href="tutorial.html#commands"><span class="step-n">1</span> Commands &amp; Replies</a>
+        <a href="tutorial.html#pools-pipelines"><span class="step-n">2</span> Pools &amp; Pipelining</a>
+        <a href="tutorial.html#transactions-scripts"><span class="step-n">3</span> Transactions &amp; Scripts</a>
+        <a href="tutorial.html#pubsub-streams"><span class="step-n">4</span> Pub/Sub &amp; Streams</a>
+        <a href="tutorial.html#sentinel-cluster"><span class="step-n">5</span> Sentinel &amp; Cluster</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Recipes &amp; Reference</div>
+        <a href="gallery.html#connecting">Connecting, TLS &amp; Auth</a>
+        <a href="gallery.html#pools">Connection Pools</a>
+        <a href="gallery.html#pipelining">Pipelining</a>
+        <a href="gallery.html#transactions">Transactions</a>
+        <a href="gallery.html#pubsub">Pub/Sub &amp; Tracking</a>
+        <a href="gallery.html#streams">Streams &amp; Groups</a>
+        <a href="gallery.html#scanning">Scanning Keyspace</a>
+        <a href="gallery.html#sentinel">Sentinel HA</a>
+        <a href="gallery.html#cluster">Cluster Routing</a>
+        <a href="gallery.html#performance">Zero-Copy &amp; Streaming</a>
+        <a href="gallery.html#errors">Errors &amp; Compatibility</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Reference</div>
+        <a href="https://github.com/0xlorenz/valk-redis/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-redis" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">GETTING STARTED</div>
+          <h1>valk-redis</h1>
+          <p>
+            Pure-Valk Redis client — RESP2/RESP3, TLS &amp; Unix sockets, connection pools, pipelining,
+            transactions, Lua scripts, Pub/Sub, Streams, Sentinel, and Cluster with zero external dependencies.
+          </p>
+          <div class="btn-row">
+            <a href="tutorial.html" class="btn btn-primary">Start the Step-by-Step Guide &rarr;</a>
+            <a href="gallery.html" class="btn btn-secondary">Browse Recipes &amp; Reference</a>
+          </div>
+        </div>
+
+        <section class="doc-section">
+          <div class="section-heading">
+            <h2>1. Install</h2>
+          </div>
+          <p>
+            Requires Valk <code>0.12.0</code> or newer. Works with both <strong>Redis</strong> and <strong>Valkey</strong>
+            over RESP2 (every version) or RESP3 (Redis 6+), with or without TLS, speaking RESP directly over <code>valk.net</code>.
+          </p>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>vman install github.com/0xlorenz/valk-redis</span>
+            <button type="button" class="copy-btn" data-copy="vman install github.com/0xlorenz/valk-redis">Copy</button>
+          </div>
+
+          <ul class="simple-list">
+            <li><strong>Zero OS-package dependencies</strong> — pure Valk over <code>valk.net</code>, nothing to install besides a server.</li>
+            <li><strong>Complete typed commands</strong> — Strings, Keys, Hashes, Lists, Sets, Sorted Sets, Streams, Bitmaps, HyperLogLog, Geospatial, Scripts/Functions, and Server/ACL helpers.</li>
+            <li><strong>Production topologies</strong> — Per-thread coroutine-aware <code>Pool</code>, automatic failover via <code>Sentinel</code>, and slot-aware <code>Cluster</code> routing with cross-slot batching.</li>
+            <li><strong>Zero-copy &amp; streaming fast paths</strong> — Byte-slice arguments, reusable/stack buffers, direct-decoded pipelines, and O(64 KB) streaming I/O for large blobs.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section">
+          <div class="section-heading">
+            <h2>2. Read in Order</h2>
+          </div>
+          <p>Everything in these docs is organized into two focused guides—plus the generated API reference:</p>
+
+          <div class="path-list">
+            <a href="tutorial.html" class="path-item">
+              <div>
+                <h3>Part 1 — Step-by-Step Guide</h3>
+                <p>Walk through connecting, typed commands &amp; replies, connection pools, pipelining, transactions, Lua scripts, Pub/Sub, Streams, Sentinel, and Cluster in 6 clear chapters.</p>
+              </div>
+              <span class="path-arrow">&rarr;</span>
+            </a>
+
+            <a href="gallery.html" class="path-item">
+              <div>
+                <h3>Part 2 — Recipes &amp; Reference</h3>
+                <p>Filterable cookbook for TLS &amp; mTLS, URL query parameters, pool tuning, dirty-connection eviction, zero-copy &amp; streaming APIs, version compatibility, and error variants.</p>
+              </div>
+              <span class="path-arrow">&rarr;</span>
+            </a>
+
+            <a href="https://github.com/0xlorenz/valk-redis/blob/main/docs/api.md" class="path-item" target="_blank" rel="noopener">
+              <div>
+                <h3>Part 3 — Full API Reference</h3>
+                <p>Auto-generated signatures and doc comments for every class, interface, union, and command in <code>valk-redis</code>.</p>
+              </div>
+              <span class="path-arrow">↗</span>
+            </a>
+          </div>
+        </section>
+
+        <section class="doc-section">
+          <div class="section-heading">
+            <h2>3. Quick Start</h2>
+          </div>
+          <p>
+            Connect to a Redis or Valkey server, run typed commands across strings, hashes, lists, and sorted sets,
+            or invoke any command directly with <code>con.run()</code>. Values are sent as raw bytes, and numbers convert automatically:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>main.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use redis
+
+fn main() {
+    let con = redis.connect("127.0.0.1", 6379) ! panic("Failed to connect: %{E.message}")
+    defer con.close()
+
+    // Strings and counters
+    con.set("greeting", "hello", 60) ! panic("%{E.message}")     // 60-second TTL
+    let greeting = con.get("greeting") ! panic("%{E.message}")   // ?String (null if missing)
+    let visits = con.incr("visits") ! panic("%{E.message}")
+
+    // Hashes, lists, and sorted sets
+    con.hset_many("user:1", .{ "name" => "Ada", "role" => "admin" }) ! panic("%{E.message}")
+    let user = con.hgetall("user:1") ! panic("%{E.message}")     // Map[String]
+    con.rpush("jobs", "send-mail") ! panic("%{E.message}")
+    let job = con.blpop("jobs", 5) ! panic("%{E.message}")       // waits up to 5 seconds
+    con.zadd("board", 30, "ada") ! panic("%{E.message}")
+    let top = con.zrange_with_scores("board", 0, 9, true) ! panic("%{E.message}")
+
+    // Run any command not covered by a typed helper
+    con.run(.{ "SET", "visits", 1, "EX", 60 }) ! panic("%{E.message}")
+    let ttl = con.run(.{ "TTL", "visits" }) ! panic("%{E.message}")
+    println(ttl.to_int())
+}</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Local Docker test stack:</strong> Run <code>make server</code> in the repo to spin up plain Redis (6399),
+            TLS &amp; mTLS servers (6400, 6404), primary/replica/sentinel (6401–6403), and a 6-node Cluster (7101–7106), then run <code>make test</code> or <code>make example</code>.
+          </div>
+
+          <div class="page-pager">
+            <a href="tutorial.html" class="pager-link next">
+              <span class="pager-dir">Next &rarr;</span>
+              <span class="pager-title">Step-by-Step Guide</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

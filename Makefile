@@ -15,5 +15,7 @@ server:
 	./tests/server.sh up
 server-down:
 	./tests/server.sh down
+site-serve:
+	python3 -m http.server 8000 --directory site
 
-.PHONY: test test-basics lint example docs server server-down
+.PHONY: test test-basics lint example docs server server-down site-serve
